@@ -1,0 +1,3202 @@
+--!nonstrict
+--[[
+	Zephyr UI v1.0.0
+	A beautiful, fully animated UI library for Roblox scripts.
+
+	• Zero external assets — every icon is drawn in code and recolors with your theme
+	• Tabs, sections, buttons, toggles, sliders, steppers, dropdowns, textboxes,
+	  keybinds, color pickers, labels, paragraphs, dividers
+	• Notifications, modal dialogs, draggable window, mobile friendly
+	• Built-in config system (save / load / delete / auto-load) with executor
+	  file API support and an in-memory fallback for Studio
+	• Live theming: 6 presets + custom themes + accent color picker
+
+	Quick start:
+		local Zephyr = loadstring(game:HttpGet("YOUR_HOST/Zephyr.lua"))()
+		local Window = Zephyr:CreateWindow({ Title = "Zephyr", Subtitle = "Example" })
+		local Tab = Window:AddTab({ Title = "Elements", Icon = "grid" })
+		local Section = Tab:AddSection("Example section")
+		Section:AddToggle({ Title = "Example toggle", Flag = "MyToggle", Callback = function(v) print(v) end })
+
+	See README.md for the full API.
+]]
+
+local Zephyr = {
+	Version = "1.0.0",
+	Flags = {},
+	Themes = {},
+	Animations = true,
+	Duration = 0.2,
+	_listening = false,
+}
+
+-- ---------------------------------------------------------------------------
+-- Services & environment
+-- ---------------------------------------------------------------------------
+
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+
+local LocalPlayer = Players.LocalPlayer
+local Camera = workspace.CurrentCamera
+
+local function GetGuiParent()
+	-- In Studio, CoreGui is locked — always use PlayerGui.
+	local okStudio, isStudio = pcall(function() return RunService:IsStudio() end)
+	if okStudio and isStudio then
+		return LocalPlayer:WaitForChild("PlayerGui")
+	end
+	if type(gethui) == "function" then
+		local ok, result = pcall(gethui)
+		if ok and result then return result end
+	end
+	local ok, coreGui = pcall(function() return game:GetService("CoreGui") end)
+	if ok and coreGui then return coreGui end
+	return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+-- Executor file API (all optional — graceful fallback to memory)
+local FileIO = {
+	write = (type(writefile) == "function") and writefile or nil,
+	read = (type(readfile) == "function") and readfile or nil,
+	isfile = (type(isfile) == "function") and isfile or nil,
+	isfolder = (type(isfolder) == "function") and isfolder or nil,
+	makefolder = (type(makefolder) == "function") and makefolder or nil,
+	listfiles = (type(listfiles) == "function") and listfiles or nil,
+	delfile = (type(delfile) == "function") and delfile or nil,
+}
+FileIO.available = FileIO.write ~= nil and FileIO.read ~= nil
+
+local MemoryConfigs = {}
+
+-- ---------------------------------------------------------------------------
+-- Small helpers
+-- ---------------------------------------------------------------------------
+
+local function New(class, props, children)
+	local obj = Instance.new(class)
+	local parent = nil
+	for key, value in pairs(props or {}) do
+		if key == "Parent" then parent = value else obj[key] = value end
+	end
+	for _, child in ipairs(children or {}) do
+		child.Parent = obj
+	end
+	if parent then obj.Parent = parent end
+	return obj
+end
+
+local function Corner(radius, parent)
+	return New("UICorner", { CornerRadius = UDim.new(0, radius), Parent = parent })
+end
+
+local function Stroke(color, thickness, transparency, parent)
+	return New("UIStroke", {
+		Color = color,
+		Thickness = thickness or 1,
+		Transparency = transparency or 0,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+		Parent = parent,
+	})
+end
+
+local function Padding(all, parent, extra)
+	local p = New("UIPadding", {
+		PaddingTop = UDim.new(0, all),
+		PaddingBottom = UDim.new(0, all),
+		PaddingLeft = UDim.new(0, all),
+		PaddingRight = UDim.new(0, all),
+		Parent = parent,
+	})
+	if extra then
+		for key, value in pairs(extra) do p[key] = value end
+	end
+	return p
+end
+
+local function List(parent, props)
+	local layout = New("UIListLayout", {
+		FillDirection = Enum.FillDirection.Vertical,
+		SortOrder = Enum.SortOrder.LayoutOrder,
+		Padding = UDim.new(0, 6),
+		Parent = parent,
+	})
+	for key, value in pairs(props or {}) do layout[key] = value end
+	return layout
+end
+
+local function Tween(obj, props, duration, style, direction)
+	if not Zephyr.Animations then
+		for key, value in pairs(props) do obj[key] = value end
+		return {
+			Completed = { Connect = function(_, fn) fn() end },
+			Cancel = function() end,
+			Pause = function() end,
+			Play = function() end,
+		}
+	end
+	local tween = TweenService:Create(
+		obj,
+		TweenInfo.new(
+			duration or Zephyr.Duration,
+			style or Enum.EasingStyle.Quad,
+			direction or Enum.EasingDirection.Out
+		),
+		props
+	)
+	tween:Play()
+	return tween
+end
+
+local function Round(value, step)
+	if step and step > 0 then
+		return math.floor(value / step + 0.5) * step
+	end
+	return math.floor(value + 0.5)
+end
+
+local function ColorToHex(color)
+	return string.format("#%02X%02X%02X",
+		math.floor(color.R * 255 + 0.5),
+		math.floor(color.G * 255 + 0.5),
+		math.floor(color.B * 255 + 0.5))
+end
+
+local function HexToColor(hex)
+	hex = tostring(hex):gsub("#", "")
+	if #hex ~= 6 or hex:find("[^%x]") then return nil end
+	local ok, result = pcall(Color3.fromHex, hex)
+	if ok then return result end
+	return nil
+end
+
+local function Luminance(color)
+	return 0.299 * color.R + 0.587 * color.G + 0.114 * color.B
+end
+
+local KEY_DISPLAY = {
+	RightControl = "RCtrl", LeftControl = "LCtrl",
+	RightShift = "RShift", LeftShift = "LShift",
+	RightAlt = "RAlt", LeftAlt = "LAlt",
+	RightSuper = "RWin", LeftSuper = "LWin",
+	Escape = "Esc", Backspace = "Back", Delete = "Del",
+	Return = "Enter", Backquote = "`",
+}
+
+local function KeyName(key)
+	if not key then return "None" end
+	return KEY_DISPLAY[key.Name] or key.Name
+end
+
+-- ---------------------------------------------------------------------------
+-- Themes
+-- ---------------------------------------------------------------------------
+
+local BASE_DARK = {
+	Background = Color3.fromRGB(13, 11, 16),
+	Sidebar = Color3.fromRGB(13, 11, 16),
+	Content = Color3.fromRGB(15, 13, 19),
+	Card = Color3.fromRGB(26, 23, 31),
+	CardHover = Color3.fromRGB(34, 30, 41),
+	Stroke = Color3.fromRGB(44, 39, 54),
+	Text = Color3.fromRGB(242, 238, 247),
+	SubText = Color3.fromRGB(143, 136, 156),
+	Accent = Color3.fromRGB(216, 180, 254),
+	AccentText = Color3.fromRGB(26, 16, 35),
+	Success = Color3.fromRGB(134, 239, 172),
+	Warning = Color3.fromRGB(252, 211, 77),
+	Error = Color3.fromRGB(252, 165, 165),
+	Info = Color3.fromRGB(147, 197, 253),
+	Overlay = Color3.fromRGB(0, 0, 0),
+}
+
+local function MakeTheme(overrides)
+	local theme = {}
+	for key, value in pairs(BASE_DARK) do theme[key] = value end
+	for key, value in pairs(overrides or {}) do theme[key] = value end
+	if not overrides or overrides.AccentText == nil then
+		theme.AccentText = Luminance(theme.Accent) > 0.55
+			and Color3.fromRGB(22, 16, 28)
+			or Color3.fromRGB(245, 243, 250)
+	end
+	return theme
+end
+
+Zephyr.Themes = {
+	Amethyst = MakeTheme({}),
+	Midnight = MakeTheme({
+		Background = Color3.fromRGB(9, 12, 19), Sidebar = Color3.fromRGB(9, 12, 19),
+		Content = Color3.fromRGB(11, 15, 23), Card = Color3.fromRGB(20, 26, 38),
+		CardHover = Color3.fromRGB(27, 34, 49), Stroke = Color3.fromRGB(40, 50, 70),
+		Text = Color3.fromRGB(235, 241, 252), SubText = Color3.fromRGB(125, 138, 163),
+		Accent = Color3.fromRGB(125, 211, 252),
+	}),
+	Rose = MakeTheme({
+		Background = Color3.fromRGB(18, 11, 14), Sidebar = Color3.fromRGB(18, 11, 14),
+		Content = Color3.fromRGB(21, 13, 17), Card = Color3.fromRGB(35, 22, 28),
+		CardHover = Color3.fromRGB(45, 29, 36), Stroke = Color3.fromRGB(66, 42, 53),
+		Text = Color3.fromRGB(252, 238, 242), SubText = Color3.fromRGB(163, 130, 141),
+		Accent = Color3.fromRGB(253, 164, 175),
+	}),
+	Emerald = MakeTheme({
+		Background = Color3.fromRGB(9, 15, 12), Sidebar = Color3.fromRGB(9, 15, 12),
+		Content = Color3.fromRGB(11, 18, 14), Card = Color3.fromRGB(20, 32, 26),
+		CardHover = Color3.fromRGB(27, 42, 34), Stroke = Color3.fromRGB(40, 63, 51),
+		Text = Color3.fromRGB(235, 250, 242), SubText = Color3.fromRGB(125, 158, 141),
+		Accent = Color3.fromRGB(110, 231, 183),
+	}),
+	Amber = MakeTheme({
+		Background = Color3.fromRGB(17, 14, 9), Sidebar = Color3.fromRGB(17, 14, 9),
+		Content = Color3.fromRGB(20, 17, 11), Card = Color3.fromRGB(34, 29, 19),
+		CardHover = Color3.fromRGB(44, 38, 25), Stroke = Color3.fromRGB(66, 57, 37),
+		Text = Color3.fromRGB(252, 247, 235), SubText = Color3.fromRGB(163, 150, 122),
+		Accent = Color3.fromRGB(252, 211, 77),
+	}),
+	Mono = MakeTheme({
+		Background = Color3.fromRGB(11, 11, 12), Sidebar = Color3.fromRGB(11, 11, 12),
+		Content = Color3.fromRGB(14, 14, 15), Card = Color3.fromRGB(25, 25, 27),
+		CardHover = Color3.fromRGB(33, 33, 36), Stroke = Color3.fromRGB(50, 50, 54),
+		Text = Color3.fromRGB(243, 243, 245), SubText = Color3.fromRGB(140, 140, 148),
+		Accent = Color3.fromRGB(229, 231, 235),
+	}),
+}
+Zephyr.Themes.Dark = Zephyr.Themes.Amethyst
+
+-- Theme registry: every themed property is registered so SetTheme can
+-- live-tween the entire interface.
+local ThemeRegistry = {}
+
+local function Themed(obj, prop, key)
+	table.insert(ThemeRegistry, { Object = obj, Property = prop, Key = key })
+	return obj
+end
+
+local function ApplyTheme(theme, animate)
+	for _, entry in ipairs(ThemeRegistry) do
+		local color = theme[entry.Key]
+		if color and entry.Object.Parent ~= nil then
+			if animate then
+				Tween(entry.Object, { [entry.Property] = color }, 0.3)
+			else
+				entry.Object[entry.Property] = color
+			end
+		end
+	end
+end
+
+-- ---------------------------------------------------------------------------
+-- Procedural icon system (24x24 coordinate space, zero assets)
+-- Shapes: box(x,y,w,h,radius,"line"|"fill"), dot(cx,cy,d),
+--         ring(cx,cy,d,thickness), bar(cx,cy,length,thickness,angle)
+-- ---------------------------------------------------------------------------
+
+local ICONS = {
+	wind = { { "bar", 11, 7, 13, 2.2, 0 }, { "bar", 12, 12, 18, 2.2, 0 }, { "bar", 10, 17, 10, 2.2, 0 } },
+	grid = { { "box", 3, 3, 8, 8, 2, "line" }, { "box", 13, 3, 8, 8, 2, "line" }, { "box", 3, 13, 8, 8, 2, "line" }, { "box", 13, 13, 8, 8, 2, "line" } },
+	bell = { { "box", 5, 3, 14, 14, 7, "line" }, { "bar", 12, 19.5, 17, 1.8, 0 }, { "dot", 12, 22, 2.4 } },
+	info = { { "ring", 12, 12, 18, 1.8 }, { "dot", 12, 7.8, 2.4 }, { "bar", 12, 14.5, 6, 1.8, 90 } },
+	box = { { "box", 3, 4, 18, 5, 1.5, "line" }, { "box", 5, 9, 14, 11, 1.5, "line" }, { "bar", 12, 13, 5, 1.6, 0 } },
+	gear = { { "ring", 12, 12, 10, 1.8 },
+		{ "bar", 20, 12, 5, 1.8, 0 }, { "bar", 17.66, 17.66, 5, 1.8, 45 },
+		{ "bar", 12, 20, 5, 1.8, 90 }, { "bar", 6.34, 17.66, 5, 1.8, 135 },
+		{ "bar", 4, 12, 5, 1.8, 0 }, { "bar", 6.34, 6.34, 5, 1.8, 45 },
+		{ "bar", 12, 4, 5, 1.8, 90 }, { "bar", 17.66, 6.34, 5, 1.8, 135 } },
+	["chevron-right"] = { { "bar", 12, 10, 6.5, 1.8, 45 }, { "bar", 12, 14, 6.5, 1.8, -45 } },
+	["chevron-down"] = { { "bar", 10, 12, 6.5, 1.8, 45 }, { "bar", 14, 12, 6.5, 1.8, -45 } },
+	check = { { "bar", 7.5, 14.5, 7, 1.9, 45 }, { "bar", 14.5, 12, 13, 1.9, -45 } },
+	x = { { "bar", 12, 12, 12, 1.9, 45 }, { "bar", 12, 12, 12, 1.9, -45 } },
+	plus = { { "bar", 12, 12, 12, 1.9, 0 }, { "bar", 12, 12, 12, 1.9, 90 } },
+	minus = { { "bar", 12, 12, 12, 1.9, 0 } },
+	sparkle = { { "bar", 12, 12, 15, 1.9, 90 }, { "bar", 12, 12, 15, 1.9, 0 }, { "bar", 12, 12, 8, 1.6, 45 }, { "bar", 12, 12, 8, 1.6, -45 } },
+	wand = { { "bar", 10, 14, 16, 1.9, -45 }, { "bar", 18, 6, 5, 1.6, 0 }, { "bar", 18, 6, 5, 1.6, 90 } },
+	keyboard = { { "box", 3, 7, 18, 11, 2, "line" }, { "dot", 7, 11, 1.9 }, { "dot", 12, 11, 1.9 }, { "dot", 17, 11, 1.9 }, { "bar", 12, 15, 8, 1.6, 0 } },
+	key = { { "ring", 8, 12, 7, 1.8 }, { "bar", 15.5, 12, 9, 1.8, 0 }, { "bar", 18, 13.8, 3.4, 1.6, 90 }, { "bar", 15, 13.8, 3.4, 1.6, 90 } },
+	palette = { { "ring", 12, 12, 18, 1.8 }, { "dot", 8, 10, 2.3 }, { "dot", 12, 7.5, 2.3 }, { "dot", 16, 10, 2.3 }, { "dot", 9, 15, 2.3 } },
+	search = { { "ring", 10, 10, 11, 1.8 }, { "bar", 16.5, 16.5, 6, 1.9, 45 } },
+	folder = { { "box", 3, 4, 9, 5, 1.5, "fill" }, { "box", 3, 7, 18, 12, 2, "line" } },
+	save = { { "box", 4, 4, 16, 16, 2, "line" }, { "box", 8, 13, 8, 7, 1, "line" }, { "bar", 12, 7.5, 6, 1.6, 0 } },
+	trash = { { "box", 6, 8, 12, 12, 2, "line" }, { "bar", 12, 6, 16, 1.8, 0 }, { "bar", 12, 4, 6, 1.8, 0 }, { "bar", 10, 13.5, 5, 1.5, 90 }, { "bar", 14, 13.5, 5, 1.5, 90 } },
+	copy = { { "box", 8, 8, 12, 12, 2, "line" }, { "box", 4, 4, 12, 12, 2, "line" } },
+	download = { { "bar", 12, 9, 10, 1.8, 90 }, { "bar", 9.5, 12.5, 6, 1.8, 45 }, { "bar", 14.5, 12.5, 6, 1.8, -45 }, { "bar", 12, 19, 14, 1.8, 0 } },
+	upload = { { "bar", 12, 10, 10, 1.8, 90 }, { "bar", 9.5, 7.5, 6, 1.8, -45 }, { "bar", 14.5, 7.5, 6, 1.8, 45 }, { "bar", 12, 19, 14, 1.8, 0 } },
+	sliders = { { "bar", 12, 7, 16, 1.6, 0 }, { "bar", 12, 12, 16, 1.6, 0 }, { "bar", 12, 17, 16, 1.6, 0 }, { "ring", 15, 7, 4.4, 1.6 }, { "ring", 8, 12, 4.4, 1.6 }, { "ring", 16, 17, 4.4, 1.6 } },
+	toggle = { { "box", 3, 8, 18, 9, 4.5, "line" }, { "dot", 15.5, 12.5, 5 } },
+	type = { { "bar", 12, 6, 12, 1.9, 0 }, { "bar", 12, 12, 12, 1.9, 90 } },
+	list = { { "box", 3, 7, 18, 10, 2, "line" }, { "bar", 10.8, 11.2, 4, 1.6, 45 }, { "bar", 13.6, 11.2, 4, 1.6, -45 } },
+	hash = { { "bar", 9, 12, 14, 1.6, 90 }, { "bar", 15, 12, 14, 1.6, 90 }, { "bar", 12, 9, 14, 1.6, 0 }, { "bar", 12, 15, 14, 1.6, 0 } },
+	user = { { "ring", 12, 8, 7, 1.8 }, { "box", 5, 14, 14, 8, 4, "line" } },
+	home = { { "box", 5, 11, 14, 9, 1.5, "line" }, { "bar", 7.5, 8, 12, 1.8, -41 }, { "bar", 16.5, 8, 12, 1.8, 41 } },
+	globe = { { "ring", 12, 12, 18, 1.8 }, { "bar", 12, 12, 18, 1.5, 0 }, { "bar", 12, 12, 18, 1.5, 90 } },
+	clock = { { "ring", 12, 12, 18, 1.8 }, { "bar", 12, 9.5, 5, 1.6, 90 }, { "bar", 14, 12, 4, 1.6, 0 } },
+	calendar = { { "box", 4, 6, 16, 15, 2, "line" }, { "bar", 12, 10.5, 16, 1.6, 0 }, { "bar", 8, 4.5, 4, 1.6, 90 }, { "bar", 16, 4.5, 4, 1.6, 90 } },
+	terminal = { { "bar", 7.5, 10, 6, 1.8, 45 }, { "bar", 7.5, 14, 6, 1.8, -45 }, { "bar", 15.5, 16, 6, 1.8, 0 } },
+	code = { { "bar", 7, 10, 6, 1.8, -45 }, { "bar", 7, 14, 6, 1.8, 45 }, { "bar", 17, 10, 6, 1.8, 45 }, { "bar", 17, 14, 6, 1.8, -45 } },
+	mail = { { "box", 3, 6, 18, 12, 2, "line" }, { "bar", 8, 10.5, 9, 1.6, 32 }, { "bar", 16, 10.5, 9, 1.6, -32 } },
+	monitor = { { "box", 3, 5, 18, 12, 2, "line" }, { "bar", 12, 20, 8, 1.8, 0 }, { "bar", 12, 18, 3, 1.8, 90 } },
+	gamepad = { { "box", 3, 8, 18, 9, 4.5, "line" }, { "bar", 8, 12.5, 4.4, 1.6, 0 }, { "bar", 8, 12.5, 4.4, 1.6, 90 }, { "dot", 15, 11, 2.1 }, { "dot", 17.2, 14, 2.1 } },
+	book = { { "box", 4, 4, 16, 16, 2, "line" }, { "bar", 8.5, 12, 16, 1.6, 90 } },
+	camera = { { "box", 3, 8, 18, 12, 2, "line" }, { "ring", 12, 14, 6, 1.6 }, { "box", 8, 5, 8, 3, 1, "fill" } },
+	image = { { "box", 3, 5, 18, 14, 2, "line" }, { "dot", 8.5, 10, 2.5 }, { "bar", 8.5, 14.5, 7, 1.6, -45 }, { "bar", 13, 14, 5.6, 1.6, 45 } },
+	lock = { { "ring", 12, 8, 8, 1.8 }, { "box", 6, 11, 12, 9, 2, "fill" } },
+	sun = { { "ring", 12, 12, 8, 1.8 },
+		{ "bar", 20.5, 12, 3, 1.6, 0 }, { "bar", 18, 18, 3, 1.6, 45 },
+		{ "bar", 12, 20.5, 3, 1.6, 90 }, { "bar", 6, 18, 3, 1.6, 135 },
+		{ "bar", 3.5, 12, 3, 1.6, 0 }, { "bar", 6, 6, 3, 1.6, 45 },
+		{ "bar", 12, 3.5, 3, 1.6, 90 }, { "bar", 18, 6, 3, 1.6, 135 } },
+	power = { { "ring", 12, 13, 15, 1.8 }, { "bar", 12, 7, 8, 1.9, 90 } },
+	alert = { { "bar", 12, 18.5, 16, 1.8, 0 }, { "bar", 8, 11.5, 15, 1.8, -59 }, { "bar", 16, 11.5, 15, 1.8, 59 }, { "bar", 12, 11, 4.4, 1.8, 90 }, { "dot", 12, 15.4, 2 } },
+	shield = { { "box", 5, 3.5, 14, 11, 3, "line" }, { "bar", 8.5, 17.5, 9.5, 1.8, 45 }, { "bar", 15.5, 17.5, 9.5, 1.8, -45 } },
+	star = { { "bar", 12, 12, 16, 1.9, 90 }, { "bar", 12, 12, 16, 1.9, 0 }, { "bar", 12, 12, 10, 1.7, 45 }, { "bar", 12, 12, 10, 1.7, -45 }, { "ring", 12, 12, 5, 1.6 } },
+}
+Zephyr.Icons = ICONS
+
+local WHITE = Color3.new(1, 1, 1)
+
+local function Icon(name, parent, size, themeKey)
+	local canvas = New("CanvasGroup", {
+		BackgroundTransparency = 1,
+		Size = UDim2.fromOffset(24, 24),
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		GroupTransparency = 0,
+		Parent = parent,
+	})
+	Themed(canvas, "GroupColor3", themeKey or "SubText")
+	canvas.GroupColor3 = Zephyr._CurrentTheme and Zephyr._CurrentTheme[themeKey or "SubText"] or WHITE
+	New("UIScale", { Scale = (size or 18) / 24, Parent = canvas })
+
+	for _, shape in ipairs(ICONS[name] or ICONS.box) do
+		local kind = shape[1]
+		if kind == "box" then
+			local _, x, y, w, h, r, mode = unpack(shape)
+			local frame = New("Frame", {
+				Position = UDim2.fromOffset(x, y),
+				Size = UDim2.fromOffset(w, h),
+				BackgroundColor3 = WHITE,
+				BackgroundTransparency = mode == "line" and 1 or 0,
+				BorderSizePixel = 0,
+				Parent = canvas,
+			})
+			Corner(r or 0, frame)
+			if mode == "line" then
+				New("UIStroke", { Color = WHITE, Thickness = 1.7, Parent = frame })
+			end
+		elseif kind == "dot" then
+			local _, cx, cy, d = unpack(shape)
+			local frame = New("Frame", {
+				Position = UDim2.fromOffset(cx - d / 2, cy - d / 2),
+				Size = UDim2.fromOffset(d, d),
+				BackgroundColor3 = WHITE,
+				BorderSizePixel = 0,
+				Parent = canvas,
+			})
+			Corner(d, frame)
+		elseif kind == "ring" then
+			local _, cx, cy, d, t = unpack(shape)
+			local frame = New("Frame", {
+				Position = UDim2.fromOffset(cx - d / 2, cy - d / 2),
+				Size = UDim2.fromOffset(d, d),
+				BackgroundTransparency = 1,
+				Parent = canvas,
+			})
+			Corner(d, frame)
+			New("UIStroke", { Color = WHITE, Thickness = t or 1.7, Parent = frame })
+		elseif kind == "bar" then
+			local _, cx, cy, len, t, angle = unpack(shape)
+			local frame = New("Frame", {
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.fromOffset(cx, cy),
+				Size = UDim2.fromOffset(len, t),
+				Rotation = angle or 0,
+				BackgroundColor3 = WHITE,
+				BorderSizePixel = 0,
+				Parent = canvas,
+			})
+			Corner(t, frame)
+		end
+	end
+	return canvas
+end
+
+-- ---------------------------------------------------------------------------
+-- Connection & input helpers
+-- ---------------------------------------------------------------------------
+
+local Connections = {}
+
+local function Connect(signal, fn)
+	local connection = signal:Connect(fn)
+	table.insert(Connections, connection)
+	return connection
+end
+
+local function IsPress(input)
+	return input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch
+end
+
+local function OnClick(gui, fn)
+	gui.Active = true
+	return Connect(gui.InputBegan, function(input)
+		if IsPress(input) then fn(input) end
+	end)
+end
+
+local function OnHover(gui, enter, leave)
+	gui.Active = true
+	Connect(gui.MouseEnter, enter)
+	Connect(gui.MouseLeave, leave)
+end
+
+-- Generic drag: onStart(input), onMove(input), onEnd(input)
+local function Drag(gui, onStart, onMove, onEnd)
+	gui.Active = true
+	local dragging = false
+	Connect(gui.InputBegan, function(input)
+		if IsPress(input) then
+			dragging = true
+			if onStart then onStart(input) end
+		end
+	end)
+	Connect(UserInputService.InputChanged, function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+			or input.UserInputType == Enum.UserInputType.Touch) then
+			if onMove then onMove(input) end
+		end
+	end)
+	Connect(UserInputService.InputEnded, function(input)
+		if dragging and IsPress(input) then
+			dragging = false
+			if onEnd then onEnd(input) end
+		end
+	end)
+end
+
+local function Ripple(gui, input, color)
+	if not Zephyr.Animations then return end
+	local pos = Vector2.new(input.Position.X, input.Position.Y) - gui.AbsolutePosition
+	local ripple = New("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromOffset(pos.X, pos.Y),
+		Size = UDim2.fromOffset(0, 0),
+		BackgroundColor3 = color,
+		BackgroundTransparency = 0.82,
+		ZIndex = 5,
+		Parent = gui,
+	})
+	Corner(999, ripple)
+	local size = math.max(gui.AbsoluteSize.X, gui.AbsoluteSize.Y) * 2.2
+	local tween = Tween(ripple, {
+		Size = UDim2.fromOffset(size, size),
+		BackgroundTransparency = 1,
+	}, 0.5)
+	tween.Completed:Connect(function() ripple:Destroy() end)
+end
+
+-- ---------------------------------------------------------------------------
+-- Themes / current theme accessor
+-- ---------------------------------------------------------------------------
+
+Zephyr._CurrentTheme = Zephyr.Themes.Amethyst
+
+local function T(key)
+	return Zephyr._CurrentTheme[key]
+end
+
+-- ---------------------------------------------------------------------------
+-- Shared card builder
+-- ---------------------------------------------------------------------------
+
+local Window = {}
+Window.__index = Window
+local Tab = {}
+Tab.__index = Tab
+local Section = {}
+Section.__index = Section
+
+local function RegisterFlag(control, flag, window)
+	control._window = window
+	if flag then
+		control.Flag = flag
+		Zephyr.Flags[flag] = control
+		if window then table.insert(window._flags, flag) end
+	end
+	return control
+end
+
+local function NextOrder(section)
+	section._count = (section._count or 0) + 1
+	return section._count
+end
+
+local function BaseCard(section, opts, config)
+	config = config or {}
+	local theme = Zephyr._CurrentTheme
+	local primary = config.Primary
+
+	local root = New("Frame", {
+		Name = opts.Title or "Card",
+		BackgroundColor3 = primary and theme.Accent or theme.Card,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		ClipsDescendants = true,
+		BorderSizePixel = 0,
+		LayoutOrder = NextOrder(section),
+		Parent = section._container,
+	})
+	Themed(root, "BackgroundColor3", primary and "Accent" or "Card")
+	Corner(8, root)
+	local border = Stroke(primary and theme.Accent or theme.Stroke, 1, primary and 0.4 or 0.35, root)
+	Themed(border, "Color", primary and "Accent" or "Stroke")
+
+	-- Vertical stack so expandable elements (dropdown / color picker) can
+	-- append a panel below the main row without overlapping it.
+	List(root, { Padding = UDim.new(0, 0) })
+
+	local scale = New("UIScale", { Scale = 1, Parent = root })
+
+	local mainRow = New("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		LayoutOrder = 1,
+		Parent = root,
+	})
+	Padding(12, mainRow)
+	List(mainRow, {
+		FillDirection = Enum.FillDirection.Horizontal,
+		VerticalAlignment = Enum.VerticalAlignment.Center,
+		Padding = UDim.new(0, 10),
+	})
+
+	local left = New("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		LayoutOrder = 1,
+		Parent = mainRow,
+	})
+	List(left, {
+		FillDirection = Enum.FillDirection.Horizontal,
+		VerticalAlignment = Enum.VerticalAlignment.Center,
+		Padding = UDim.new(0, 10),
+	})
+
+	local textCol
+	if opts.Icon then
+		local iconHolder = New("Frame", {
+			BackgroundTransparency = 1,
+			Size = UDim2.fromOffset(20, 20),
+			LayoutOrder = 1,
+			Parent = left,
+		})
+		Icon(opts.Icon, iconHolder, 19, primary and "AccentText" or "Accent")
+		textCol = New("Frame", {
+			BackgroundTransparency = 1,
+			Size = UDim2.new(1, -30, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			LayoutOrder = 2,
+			Parent = left,
+		})
+	else
+		textCol = New("Frame", {
+			BackgroundTransparency = 1,
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			LayoutOrder = 1,
+			Parent = left,
+		})
+	end
+	List(textCol, { Padding = UDim.new(0, 3) })
+
+	local titleLabel = New("TextLabel", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 16),
+		Font = Enum.Font.GothamMedium,
+		Text = opts.Title or "Control",
+		TextColor3 = primary and theme.AccentText or theme.Text,
+		TextSize = 14,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		LayoutOrder = 1,
+		Parent = textCol,
+	})
+	Themed(titleLabel, "TextColor3", primary and "AccentText" or "Text")
+
+	if opts.Description then
+		local desc = New("TextLabel", {
+			BackgroundTransparency = 1,
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			Font = Enum.Font.Gotham,
+			Text = opts.Description,
+			TextColor3 = primary and theme.AccentText or theme.SubText,
+			TextTransparency = primary and 0.25 or 0,
+			TextSize = 12,
+			TextWrapped = true,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			LayoutOrder = 2,
+			Parent = textCol,
+		})
+		Themed(desc, "TextColor3", primary and "AccentText" or "SubText")
+	end
+
+	local right = New("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.fromOffset(0, 0),
+		AutomaticSize = Enum.AutomaticSize.X,
+		LayoutOrder = 2,
+		Parent = mainRow,
+	})
+	List(right, {
+		FillDirection = Enum.FillDirection.Horizontal,
+		VerticalAlignment = Enum.VerticalAlignment.Center,
+		HorizontalAlignment = Enum.HorizontalAlignment.Right,
+		Padding = UDim.new(0, 6),
+	})
+
+	-- Keep the left column sized around the right-hand control.
+	local function UpdateLeftWidth()
+		left.Size = UDim2.new(1, -(right.AbsoluteSize.X + 12), 0, 0)
+	end
+	Connect(right:GetPropertyChangedSignal("AbsoluteSize"), UpdateLeftWidth)
+	UpdateLeftWidth()
+
+	if not primary then
+		OnHover(root,
+			function() Tween(root, { BackgroundColor3 = T("CardHover") }, 0.15) end,
+			function() Tween(root, { BackgroundColor3 = T("Card") }, 0.2) end)
+	end
+
+	local control = {
+		Instance = root,
+		Type = config.Type or "Card",
+		Title = opts.Title,
+		_section = section,
+		_titleLabel = titleLabel,
+	}
+
+	function control:SetTitle(text)
+		self.Title = text
+		titleLabel.Text = text
+	end
+
+	if config.Clickable then
+		OnClick(root, function(input)
+			Ripple(root, input, primary and T("AccentText") or T("Accent"))
+			Tween(scale, { Scale = 0.985 }, 0.06).Completed:Connect(function()
+				Tween(scale, { Scale = 1 }, 0.12)
+			end)
+			if opts.Callback then
+				task.spawn(opts.Callback)
+			end
+		end)
+	end
+
+	return control, root, mainRow, right, scale
+end
+
+local function Chip(parent, width, height)
+	local chip = New("Frame", {
+		BackgroundColor3 = T("CardHover"),
+		Size = UDim2.fromOffset(width or 0, height or 28),
+		AutomaticSize = width and Enum.AutomaticSize.None or Enum.AutomaticSize.X,
+		BorderSizePixel = 0,
+		Parent = parent,
+	})
+	Themed(chip, "BackgroundColor3", "CardHover")
+	Corner(6, chip)
+	Padding(6, chip, { PaddingTop = UDim.new(0, 0), PaddingBottom = UDim.new(0, 0) })
+	return chip
+end
+
+-- ---------------------------------------------------------------------------
+-- Section
+-- ---------------------------------------------------------------------------
+
+function Tab:AddSection(title)
+	local section = setmetatable({
+		_tab = self,
+		_window = self._window,
+		_count = 0,
+	}, Section)
+
+	self._empty.Visible = false
+	self._sectionCount = self._sectionCount + 1
+	local order = self._sectionCount * 2
+
+	local header = New("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 22),
+		LayoutOrder = order - 1,
+		Parent = self._list,
+	})
+	local label = New("TextLabel", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(0, 0),
+		Size = UDim2.fromOffset(0, 22),
+		AutomaticSize = Enum.AutomaticSize.X,
+		Font = Enum.Font.GothamMedium,
+		Text = string.upper(title or "SECTION"),
+		TextColor3 = T("SubText"),
+		TextSize = 11,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Parent = header,
+	})
+	Themed(label, "TextColor3", "SubText")
+	local line = New("Frame", {
+		BackgroundColor3 = T("Stroke"),
+		BackgroundTransparency = 0.4,
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 0, 0.5, 0),
+		Size = UDim2.new(1, 0, 0, 1),
+		BorderSizePixel = 0,
+		Parent = header,
+	})
+	Themed(line, "BackgroundColor3", "Stroke")
+	local function UpdateLine()
+		local width = label.AbsoluteSize.X
+		line.Position = UDim2.new(0, width + 12, 0.5, 0)
+		line.Size = UDim2.new(1, -(width + 12), 0, 1)
+	end
+	Connect(label:GetPropertyChangedSignal("AbsoluteSize"), UpdateLine)
+	UpdateLine()
+
+	section._container = New("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		LayoutOrder = order,
+		Parent = self._list,
+	})
+	List(section._container, { Padding = UDim.new(0, 8) })
+
+	return section
+end
+
+-- ---------------------------------------------------------------------------
+-- Elements
+-- ---------------------------------------------------------------------------
+
+function Section:AddButton(opts)
+	opts = opts or {}
+	local control, _, _, right = BaseCard(self, opts, {
+		Type = "Button",
+		Primary = opts.Primary,
+		Clickable = true,
+	})
+	local chevronHolder = New("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.fromOffset(16, 16),
+		Parent = right,
+	})
+	Icon("chevron-right", chevronHolder, 15, opts.Primary and "AccentText" or "SubText")
+	return control
+end
+
+function Section:AddToggle(opts)
+	opts = opts or {}
+	local control, root, _, right = BaseCard(self, opts, { Type = "Toggle" })
+	local value = opts.Default == true
+
+	local track = New("Frame", {
+		BackgroundColor3 = value and T("Accent") or T("Stroke"),
+		Size = UDim2.fromOffset(38, 21),
+		BorderSizePixel = 0,
+		Parent = right,
+	})
+	Corner(11, track)
+	local knob = New("Frame", {
+		BackgroundColor3 = value and T("AccentText") or T("SubText"),
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = value and UDim2.new(0, 20, 0.5, 0) or UDim2.new(0, 3, 0.5, 0),
+		Size = UDim2.fromOffset(15, 15),
+		BorderSizePixel = 0,
+		Parent = track,
+	})
+	Corner(8, knob)
+
+	control.Value = value
+	control._track = track
+	control._knob = knob
+
+	local function Render(animate)
+		local props = {
+			Position = value and UDim2.new(0, 20, 0.5, 0) or UDim2.new(0, 3, 0.5, 0),
+			BackgroundColor3 = value and T("AccentText") or T("SubText"),
+		}
+		local trackProps = { BackgroundColor3 = value and T("Accent") or T("Stroke") }
+		if animate then
+			Tween(knob, props, 0.18)
+			Tween(track, trackProps, 0.18)
+		else
+			for k, v in pairs(props) do knob[k] = v end
+			for k, v in pairs(trackProps) do track[k] = v end
+		end
+	end
+
+	function control:SetValue(newValue)
+		value = newValue == true
+		self.Value = value
+		Render(true)
+		if opts.Callback then task.spawn(opts.Callback, value) end
+	end
+
+	function control:GetValue() return value end
+	function control:Toggle() self:SetValue(not value) end
+
+	OnClick(root, function(input)
+		Ripple(root, input, T("Accent"))
+		control:Toggle()
+	end)
+
+	Render(false)
+	return RegisterFlag(control, opts.Flag, self._window)
+end
+
+function Section:AddSlider(opts)
+	opts = opts or {}
+	local min = opts.Min or 0
+	local max = opts.Max or 100
+	local step = opts.Step or 1
+	local suffix = opts.Suffix or ""
+	local value = math.clamp(opts.Default or min, min, max)
+
+	local theme = Zephyr._CurrentTheme
+	local root = New("Frame", {
+		Name = opts.Title or "Slider",
+		BackgroundColor3 = theme.Card,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		ClipsDescendants = true,
+		BorderSizePixel = 0,
+		LayoutOrder = NextOrder(self),
+		Parent = self._container,
+	})
+	Themed(root, "BackgroundColor3", "Card")
+	Corner(8, root)
+	Themed(Stroke(theme.Stroke, 1, 0.35, root), "Color", "Stroke")
+	Padding(12, root)
+	List(root, { Padding = UDim.new(0, 12) })
+	OnHover(root,
+		function() Tween(root, { BackgroundColor3 = T("CardHover") }, 0.15) end,
+		function() Tween(root, { BackgroundColor3 = T("Card") }, 0.2) end)
+
+	local titleRow = New("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 22),
+		LayoutOrder = 1,
+		Parent = root,
+	})
+	local titleLabel = New("TextLabel", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, -70, 1, 0),
+		Font = Enum.Font.GothamMedium,
+		Text = opts.Title or "Slider",
+		TextColor3 = theme.Text,
+		TextSize = 14,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Parent = titleRow,
+	})
+	Themed(titleLabel, "TextColor3", "Text")
+
+	local valueChip = New("Frame", {
+		BackgroundColor3 = theme.CardHover,
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, 0, 0.5, 0),
+		Size = UDim2.fromOffset(52, 22),
+		BorderSizePixel = 0,
+		Parent = titleRow,
+	})
+	Themed(valueChip, "BackgroundColor3", "CardHover")
+	Corner(6, valueChip)
+	local valueLabel = New("TextLabel", {
+		BackgroundTransparency = 1,
+		Size = UDim2.fromScale(1, 1),
+		Font = Enum.Font.GothamMedium,
+		Text = tostring(value) .. suffix,
+		TextColor3 = theme.Text,
+		TextSize = 12,
+		Parent = valueChip,
+	})
+	Themed(valueLabel, "TextColor3", "Text")
+
+	local trackRow = New("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 16),
+		LayoutOrder = 2,
+		Parent = root,
+	})
+	local track = New("Frame", {
+		BackgroundColor3 = theme.Stroke,
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 0, 0.5, 0),
+		Size = UDim2.new(1, 0, 0, 4),
+		BorderSizePixel = 0,
+		Parent = trackRow,
+	})
+	Themed(track, "BackgroundColor3", "Stroke")
+	Corner(2, track)
+	local fill = New("Frame", {
+		BackgroundColor3 = theme.Accent,
+		Size = UDim2.fromScale((value - min) / (max - min), 1),
+		BorderSizePixel = 0,
+		Parent = track,
+	})
+	Themed(fill, "BackgroundColor3", "Accent")
+	Corner(2, fill)
+	local knob = New("Frame", {
+		BackgroundColor3 = theme.Accent,
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.new((value - min) / (max - min), 0, 0.5, 0),
+		Size = UDim2.fromOffset(13, 13),
+		ZIndex = 2,
+		BorderSizePixel = 0,
+		Parent = track,
+	})
+	Themed(knob, "BackgroundColor3", "Accent")
+	Corner(7, knob)
+	Themed(Stroke(theme.Background, 2, 0, knob), "Color", "Background")
+	local knobScale = New("UIScale", { Scale = 1, Parent = knob })
+
+	local control = {
+		Instance = root,
+		Type = "Slider",
+		Title = opts.Title,
+		Value = value,
+		Min = min,
+		Max = max,
+	}
+
+	local function Format(v)
+		if step < 1 then
+			local decimals = math.max(0, math.ceil(-math.log10(step)))
+			return string.format("%." .. decimals .. "f", v) .. suffix
+		end
+		return tostring(Round(v, step)) .. suffix
+	end
+
+	local function Render(v, animate)
+		local alpha = (v - min) / (max - min)
+		valueLabel.Text = Format(v)
+		if animate then
+			Tween(fill, { Size = UDim2.fromScale(alpha, 1) }, 0.15)
+			Tween(knob, { Position = UDim2.new(alpha, 0, 0.5, 0) }, 0.15)
+		else
+			fill.Size = UDim2.fromScale(alpha, 1)
+			knob.Position = UDim2.new(alpha, 0, 0.5, 0)
+		end
+	end
+
+	function control:SetValue(newValue, animate)
+		newValue = math.clamp(Round(newValue, step), min, max)
+		local changed = newValue ~= value
+		value = newValue
+		self.Value = value
+		Render(value, animate ~= false)
+		if changed and opts.Callback then task.spawn(opts.Callback, value) end
+	end
+
+	function control:GetValue() return value end
+
+	local function InputToValue(input)
+		local alpha = math.clamp((input.Position.X - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
+		return min + alpha * (max - min)
+	end
+
+	Drag(trackRow,
+		function(input)
+			Tween(knobScale, { Scale = 1.25 }, 0.12)
+			control:SetValue(InputToValue(input), false)
+		end,
+		function(input) control:SetValue(InputToValue(input), false) end,
+		function() Tween(knobScale, { Scale = 1 }, 0.15) end)
+
+	Render(value, false)
+	return RegisterFlag(control, opts.Flag, self._window)
+end
+
+function Section:AddStepper(opts)
+	opts = opts or {}
+	local min = opts.Min or 0
+	local max = opts.Max or 10
+	local step = opts.Step or 1
+	local value = math.clamp(opts.Default or min, min, max)
+
+	local control, _, _, right = BaseCard(self, opts, { Type = "Stepper" })
+
+	local box = New("Frame", {
+		BackgroundColor3 = T("CardHover"),
+		Size = UDim2.fromOffset(96, 28),
+		BorderSizePixel = 0,
+		Parent = right,
+	})
+	Themed(box, "BackgroundColor3", "CardHover")
+	Corner(6, box)
+
+	local function StepButton(iconName, layoutOrder, anchorX, posX)
+		local btn = New("Frame", {
+			BackgroundTransparency = 1,
+			AnchorPoint = Vector2.new(anchorX, 0.5),
+			Position = UDim2.new(posX, 0, 0.5, 0),
+			Size = UDim2.fromOffset(26, 26),
+			Parent = box,
+		})
+		Corner(5, btn)
+		local icon = Icon(iconName, btn, 13, "SubText")
+		local btnScale = New("UIScale", { Scale = 1, Parent = btn })
+		OnHover(btn,
+			function()
+				Tween(btn, { BackgroundTransparency = 0.6, BackgroundColor3 = T("Stroke") }, 0.12)
+				Tween(icon, { GroupColor3 = T("Text") }, 0.12)
+			end,
+			function()
+				Tween(btn, { BackgroundTransparency = 1 }, 0.15)
+				Tween(icon, { GroupColor3 = T("SubText") }, 0.15)
+			end)
+		return btn, btnScale
+	end
+
+	local minusBtn, minusScale = StepButton("minus", 1, 0, 0)
+	local plusBtn, plusScale = StepButton("plus", 2, 1, 1)
+
+	local valueLabel = New("TextLabel", {
+		BackgroundTransparency = 1,
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(40, 26),
+		Font = Enum.Font.GothamBold,
+		Text = tostring(value),
+		TextColor3 = T("Text"),
+		TextSize = 13,
+		Parent = box,
+	})
+	Themed(valueLabel, "TextColor3", "Text")
+	local valueScale = New("UIScale", { Scale = 1, Parent = valueLabel })
+
+	control.Value = value
+	control.Min = min
+	control.Max = max
+
+	function control:SetValue(newValue)
+		newValue = math.clamp(Round(newValue, step), min, max)
+		local changed = newValue ~= value
+		value = newValue
+		self.Value = value
+		valueLabel.Text = tostring(value)
+		if changed then
+			Tween(valueScale, { Scale = 1.2 }, 0.08).Completed:Connect(function()
+				Tween(valueScale, { Scale = 1 }, 0.12)
+			end)
+			if opts.Callback then task.spawn(opts.Callback, value) end
+		end
+	end
+
+	function control:GetValue() return value end
+
+	local function Hold(btn, btnScale, delta)
+		local held = false
+		Connect(btn.InputBegan, function(input)
+			if not IsPress(input) then return end
+			held = true
+			Tween(btnScale, { Scale = 0.85 }, 0.06)
+			control:SetValue(value + delta)
+			task.spawn(function()
+				task.wait(0.4)
+				while held do
+					control:SetValue(value + delta)
+					task.wait(0.07)
+				end
+			end)
+		end)
+		local function Release()
+			if held then
+				held = false
+				Tween(btnScale, { Scale = 1 }, 0.1)
+			end
+		end
+		Connect(btn.InputEnded, function(input)
+			if IsPress(input) then Release() end
+		end)
+		Connect(btn.MouseLeave, Release)
+	end
+
+	minusBtn.Active = true
+	plusBtn.Active = true
+	Hold(minusBtn, minusScale, -step)
+	Hold(plusBtn, plusScale, step)
+
+	return RegisterFlag(control, opts.Flag, self._window)
+end
+
+function Section:AddDropdown(opts)
+	opts = opts or {}
+	local options = opts.Options or {}
+	local multi = opts.Multi == true
+	local value
+	if multi then
+		value = {}
+		if type(opts.Default) == "table" then
+			for _, v in ipairs(opts.Default) do table.insert(value, v) end
+		end
+	else
+		value = opts.Default or options[1]
+	end
+
+	local control, root, _, right = BaseCard(self, opts, { Type = "Dropdown" })
+	root.AutomaticSize = Enum.AutomaticSize.Y
+
+	local chip = Chip(right, nil, 28)
+	local chipLabel = New("TextLabel", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(0, 0, 1, 0),
+		AutomaticSize = Enum.AutomaticSize.X,
+		Font = Enum.Font.GothamMedium,
+		Text = "",
+		TextColor3 = T("Text"),
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Parent = chip,
+	})
+	Themed(chipLabel, "TextColor3", "Text")
+	local chevronHolder = New("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.fromOffset(16, 16),
+		Parent = chip,
+	})
+	local chevron = Icon("chevron-down", chevronHolder, 14, "SubText")
+	-- lay chip contents horizontally
+	List(chip, {
+		FillDirection = Enum.FillDirection.Horizontal,
+		VerticalAlignment = Enum.VerticalAlignment.Center,
+		Padding = UDim.new(0, 4),
+	})
+
+	local panel = New("ScrollingFrame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 0),
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ScrollBarThickness = 2,
+		ScrollBarImageColor3 = T("Stroke"),
+		BorderSizePixel = 0,
+		ClipsDescendants = true,
+		Visible = false,
+		LayoutOrder = 2,
+		Parent = root,
+	})
+	Themed(panel, "ScrollBarImageColor3", "Stroke")
+	Padding(8, panel, { PaddingTop = UDim.new(0, 0), PaddingBottom = UDim.new(0, 8) })
+	List(panel, { Padding = UDim.new(0, 2) })
+
+	control.Value = value
+	control.Options = options
+	local open = false
+	local optionButtons = {}
+
+	local function DisplayText()
+		if multi then
+			if #value == 0 then return opts.Placeholder or "None" end
+			if #value <= 2 then return table.concat(value, ", ") end
+			return tostring(#value) .. " selected"
+		end
+		return tostring(value or opts.Placeholder or "None")
+	end
+
+	local function RefreshOptions()
+		for _, btn in ipairs(optionButtons) do btn:Destroy() end
+		optionButtons = {}
+		for _, option in ipairs(options) do
+			local optionName = tostring(option)
+			local btn = New("TextButton", {
+				BackgroundColor3 = T("CardHover"),
+				BackgroundTransparency = 1,
+				Size = UDim2.new(1, 0, 0, 28),
+				Font = Enum.Font.Gotham,
+				Text = "",
+				AutoButtonColor = false,
+				Parent = panel,
+			})
+			Corner(6, btn)
+			local label = New("TextLabel", {
+				BackgroundTransparency = 1,
+				Position = UDim2.fromOffset(10, 0),
+				Size = UDim2.new(1, -36, 1, 0),
+				Font = Enum.Font.Gotham,
+				Text = optionName,
+				TextColor3 = T("Text"),
+				TextSize = 12,
+				TextXAlignment = Enum.TextXAlignment.Left,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+				Parent = btn,
+			})
+			Themed(label, "TextColor3", "Text")
+			local checkHolder = New("Frame", {
+				BackgroundTransparency = 1,
+				AnchorPoint = Vector2.new(1, 0.5),
+				Position = UDim2.new(1, -8, 0.5, 0),
+				Size = UDim2.fromOffset(14, 14),
+				Parent = btn,
+			})
+			local check = Icon("check", checkHolder, 13, "Accent")
+			check.GroupTransparency = 1
+
+			local function IsSelected()
+				if multi then
+					for _, v in ipairs(value) do if v == option then return true end end
+					return false
+				end
+				return value == option
+			end
+
+			local function RenderOption()
+				local selected = IsSelected()
+				Tween(check, { GroupTransparency = selected and 0 or 1 }, 0.12)
+				Tween(label, { TextColor3 = selected and T("Accent") or T("Text") }, 0.12)
+			end
+
+			OnHover(btn,
+				function() Tween(btn, { BackgroundTransparency = 0.5 }, 0.12) end,
+				function() Tween(btn, { BackgroundTransparency = 1 }, 0.15) end)
+			Connect(btn.MouseButton1Click, function()
+				if multi then
+					local found = nil
+					for i, v in ipairs(value) do
+						if v == option then
+							found = i
+							break
+						end
+					end
+					if found then table.remove(value, found) else table.insert(value, option) end
+					control.Value = value
+					RenderOption()
+					chipLabel.Text = DisplayText()
+					if opts.Callback then task.spawn(opts.Callback, value) end
+				else
+					value = option
+					control.Value = value
+					chipLabel.Text = DisplayText()
+					for _, other in ipairs(optionButtons) do
+						if other._render then other._render() end
+					end
+					control:SetOpen(false)
+					if opts.Callback then task.spawn(opts.Callback, value) end
+				end
+			end)
+
+			btn._render = RenderOption
+			table.insert(optionButtons, btn)
+			RenderOption()
+		end
+	end
+
+	function control:SetOpen(state)
+		open = state
+		Tween(chevron, { Rotation = open and 180 or 0 }, 0.18)
+		if open then
+			panel.Visible = true
+			local height = math.min(#options, 6) * 30 + 8
+			Tween(panel, { Size = UDim2.new(1, 0, 0, height) }, 0.22, Enum.EasingStyle.Quart)
+		else
+			Tween(panel, { Size = UDim2.new(1, 0, 0, 0) }, 0.18, Enum.EasingStyle.Quart).Completed:Connect(function()
+				if not open then panel.Visible = false end
+			end)
+		end
+	end
+
+	function control:SetValue(newValue)
+		if multi then
+			value = {}
+			if type(newValue) == "table" then
+				for _, v in ipairs(newValue) do table.insert(value, v) end
+			end
+		else
+			value = newValue
+		end
+		self.Value = value
+		chipLabel.Text = DisplayText()
+		for _, btn in ipairs(optionButtons) do
+			if btn._render then btn._render() end
+		end
+		if opts.Callback then task.spawn(opts.Callback, value) end
+	end
+
+	function control:GetValue() return value end
+
+	function control:SetOptions(newOptions)
+		options = newOptions
+		self.Options = newOptions
+		RefreshOptions()
+		chipLabel.Text = DisplayText()
+	end
+
+	OnClick(chip, function() control:SetOpen(not open) end)
+	OnHover(chip,
+		function() Tween(chip, { BackgroundColor3 = T("Stroke") }, 0.12) end,
+		function() Tween(chip, { BackgroundColor3 = T("CardHover") }, 0.15) end)
+
+	chipLabel.Text = DisplayText()
+	RefreshOptions()
+	return RegisterFlag(control, opts.Flag, self._window)
+end
+
+function Section:AddTextbox(opts)
+	opts = opts or {}
+	local value = opts.Default or ""
+	local control, _, _, right = BaseCard(self, opts, { Type = "Textbox" })
+
+	local box = New("Frame", {
+		BackgroundColor3 = T("CardHover"),
+		Size = UDim2.fromOffset(opts.Width or 150, 28),
+		BorderSizePixel = 0,
+		Parent = right,
+	})
+	Themed(box, "BackgroundColor3", "CardHover")
+	Corner(6, box)
+	local border = Stroke(T("Stroke"), 1, 0.5, box)
+	Themed(border, "Color", "Stroke")
+	Padding(8, box, { PaddingTop = UDim.new(0, 0), PaddingBottom = UDim.new(0, 0) })
+
+	local input = New("TextBox", {
+		BackgroundTransparency = 1,
+		Size = UDim2.fromScale(1, 1),
+		Font = Enum.Font.Gotham,
+		Text = value,
+		PlaceholderText = opts.Placeholder or "Type here...",
+		PlaceholderColor3 = T("SubText"),
+		TextColor3 = T("Text"),
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		ClearTextOnFocus = opts.ClearOnFocus == true,
+		Parent = box,
+	})
+	Themed(input, "TextColor3", "Text")
+	Themed(input, "PlaceholderColor3", "SubText")
+
+	control.Value = value
+	control._input = input
+
+	function control:SetValue(newValue)
+		value = tostring(newValue or "")
+		self.Value = value
+		input.Text = value
+		if opts.Callback then task.spawn(opts.Callback, value) end
+	end
+
+	function control:GetValue() return value end
+
+	Connect(input.Focused, function()
+		Tween(border, { Color = T("Accent"), Transparency = 0 }, 0.15)
+	end)
+	Connect(input.FocusLost, function(enterPressed)
+		Tween(border, { Color = T("Stroke"), Transparency = 0.5 }, 0.2)
+		value = input.Text
+		control.Value = value
+		if opts.Callback then task.spawn(opts.Callback, value, enterPressed) end
+	end)
+
+	return RegisterFlag(control, opts.Flag, self._window)
+end
+
+function Section:AddKeybind(opts)
+	opts = opts or {}
+	local value = opts.Default
+	if type(value) == "string" then value = Enum.KeyCode[value] end
+	local control, _, _, right = BaseCard(self, opts, { Type = "Keybind" })
+
+	local chip = Chip(right, nil, 28)
+	local keyLabel = New("TextLabel", {
+		BackgroundTransparency = 1,
+		Size = UDim2.fromOffset(0, 28),
+		AutomaticSize = Enum.AutomaticSize.X,
+		Font = Enum.Font.GothamMedium,
+		Text = KeyName(value),
+		TextColor3 = T("Text"),
+		TextSize = 12,
+		Parent = chip,
+	})
+	Themed(keyLabel, "TextColor3", "Text")
+	local chipBorder = Stroke(T("Stroke"), 1, 1, chip)
+	Themed(chipBorder, "Color", "Accent")
+
+	control.Value = value
+	local listening = false
+	local pulseTween = nil
+
+	local function StopListening()
+		listening = false
+		Zephyr._listening = false
+		if pulseTween then
+			pulseTween:Cancel()
+			pulseTween = nil
+		end
+		chipBorder.Transparency = 1
+		keyLabel.Text = KeyName(value)
+		Tween(keyLabel, { TextColor3 = T("Text") }, 0.15)
+	end
+
+	function control:SetValue(newKey)
+		if type(newKey) == "string" then
+			if newKey == "None" or newKey == "" then
+				newKey = nil
+			else
+				newKey = Enum.KeyCode[newKey]
+			end
+		end
+		value = newKey
+		self.Value = value
+		keyLabel.Text = KeyName(value)
+		if opts.Callback then task.spawn(opts.Callback, value) end
+	end
+
+	function control:GetValue() return value end
+
+	OnClick(chip, function()
+		if listening then
+			StopListening()
+			return
+		end
+		listening = true
+		Zephyr._listening = true
+		keyLabel.Text = "..."
+		Tween(keyLabel, { TextColor3 = T("Accent") }, 0.12)
+		chipBorder.Transparency = 0
+		if Zephyr.Animations then
+			pulseTween = TweenService:Create(chipBorder,
+				TweenInfo.new(0.5, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
+				{ Transparency = 0.6 })
+			pulseTween:Play()
+		end
+	end)
+
+	Connect(UserInputService.InputBegan, function(input, gameProcessed)
+		if listening then
+			if input.UserInputType == Enum.UserInputType.Keyboard then
+				local key = input.KeyCode
+				if key == Enum.KeyCode.Escape then
+					StopListening()
+				elseif key == Enum.KeyCode.Backspace and opts.AllowNone ~= false then
+					StopListening()
+					control:SetValue(nil)
+				elseif key ~= Enum.KeyCode.Unknown then
+					StopListening()
+					control:SetValue(key)
+				end
+			end
+			return
+		end
+		if gameProcessed then return end
+		if value and input.KeyCode == value and opts.OnPressed then
+			task.spawn(opts.OnPressed, value)
+		end
+	end)
+
+	OnHover(chip,
+		function() if not listening then Tween(chip, { BackgroundColor3 = T("Stroke") }, 0.12) end end,
+		function() Tween(chip, { BackgroundColor3 = T("CardHover") }, 0.15) end)
+
+	return RegisterFlag(control, opts.Flag, self._window)
+end
+
+function Section:AddColorPicker(opts)
+	opts = opts or {}
+	local value = opts.Default or Color3.fromRGB(216, 180, 254)
+	if type(value) == "string" then
+		value = HexToColor(value) or Color3.fromRGB(216, 180, 254)
+	end
+	local h, s, v = value:ToHSV()
+
+	local control, root, _, right = BaseCard(self, opts, { Type = "ColorPicker" })
+
+	local chip = Chip(right, nil, 28)
+	List(chip, {
+		FillDirection = Enum.FillDirection.Horizontal,
+		VerticalAlignment = Enum.VerticalAlignment.Center,
+		Padding = UDim.new(0, 6),
+	})
+	local swatch = New("Frame", {
+		BackgroundColor3 = value,
+		Size = UDim2.fromOffset(26, 16),
+		BorderSizePixel = 0,
+		Parent = chip,
+	})
+	Corner(4, swatch)
+	Stroke(T("Stroke"), 1, 0.4, swatch)
+	local hexLabel = New("TextLabel", {
+		BackgroundTransparency = 1,
+		Size = UDim2.fromOffset(0, 28),
+		AutomaticSize = Enum.AutomaticSize.X,
+		Font = Enum.Font.GothamMedium,
+		Text = ColorToHex(value),
+		TextColor3 = T("Text"),
+		TextSize = 11,
+		Parent = chip,
+	})
+	Themed(hexLabel, "TextColor3", "Text")
+	local chevronHolder = New("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.fromOffset(14, 14),
+		Parent = chip,
+	})
+	local chevron = Icon("chevron-down", chevronHolder, 13, "SubText")
+
+	-- Expansion panel -------------------------------------------------------
+	local panel = New("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 0),
+		ClipsDescendants = true,
+		Visible = false,
+		LayoutOrder = 2,
+		Parent = root,
+	})
+	Padding(12, panel, { PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 12) })
+	local panelRow = New("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 116),
+		Parent = panel,
+	})
+	List(panelRow, {
+		FillDirection = Enum.FillDirection.Horizontal,
+		VerticalAlignment = Enum.VerticalAlignment.Center,
+		Padding = UDim.new(0, 10),
+	})
+
+	-- Saturation / value square
+	local svSquare = New("Frame", {
+		BackgroundColor3 = Color3.fromHSV(h, 1, 1),
+		Size = UDim2.new(1, -122, 1, 0),
+		BorderSizePixel = 0,
+		LayoutOrder = 1,
+		Parent = panelRow,
+	})
+	Corner(6, svSquare)
+	local whiteOverlay = New("Frame", {
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		Size = UDim2.fromScale(1, 1),
+		BorderSizePixel = 0,
+		Parent = svSquare,
+	})
+	Corner(6, whiteOverlay)
+	New("UIGradient", {
+		Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 0),
+			NumberSequenceKeypoint.new(1, 1),
+		}),
+		Parent = whiteOverlay,
+	})
+	local blackOverlay = New("Frame", {
+		BackgroundColor3 = Color3.new(0, 0, 0),
+		Size = UDim2.fromScale(1, 1),
+		BorderSizePixel = 0,
+		Parent = svSquare,
+	})
+	Corner(6, blackOverlay)
+	New("UIGradient", {
+		Rotation = 90,
+		Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 1),
+			NumberSequenceKeypoint.new(1, 0),
+		}),
+		Parent = blackOverlay,
+	})
+	local svCursor = New("Frame", {
+		BackgroundTransparency = 1,
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(s, 1 - v),
+		Size = UDim2.fromOffset(12, 12),
+		ZIndex = 3,
+		Parent = svSquare,
+	})
+	Corner(8, svCursor)
+	Stroke(Color3.new(1, 1, 1), 2, 0, svCursor)
+	Stroke(Color3.new(0, 0, 0), 1, 0.5, svCursor)
+
+	-- Hue bar
+	local hueBar = New("Frame", {
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		Size = UDim2.new(0, 14, 1, 0),
+		BorderSizePixel = 0,
+		LayoutOrder = 2,
+		Parent = panelRow,
+	})
+	Corner(4, hueBar)
+	New("UIGradient", {
+		Rotation = 90,
+		Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, Color3.fromHSV(0, 1, 1)),
+			ColorSequenceKeypoint.new(0.167, Color3.fromHSV(0.167, 1, 1)),
+			ColorSequenceKeypoint.new(0.333, Color3.fromHSV(0.333, 1, 1)),
+			ColorSequenceKeypoint.new(0.5, Color3.fromHSV(0.5, 1, 1)),
+			ColorSequenceKeypoint.new(0.667, Color3.fromHSV(0.667, 1, 1)),
+			ColorSequenceKeypoint.new(0.833, Color3.fromHSV(0.833, 1, 1)),
+			ColorSequenceKeypoint.new(1, Color3.fromHSV(1, 1, 1)),
+		}),
+		Parent = hueBar,
+	})
+	local hueCursor = New("Frame", {
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, h),
+		Size = UDim2.new(1, 4, 0, 4),
+		ZIndex = 3,
+		BorderSizePixel = 0,
+		Parent = hueBar,
+	})
+	Corner(2, hueCursor)
+	Stroke(Color3.new(0, 0, 0), 1, 0.6, hueCursor)
+
+	-- Preview column
+	local previewCol = New("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(0, 88, 1, 0),
+		LayoutOrder = 3,
+		Parent = panelRow,
+	})
+	List(previewCol, { Padding = UDim.new(0, 8), HorizontalAlignment = Enum.HorizontalAlignment.Center })
+	local preview = New("Frame", {
+		BackgroundColor3 = value,
+		Size = UDim2.new(1, 0, 0, 44),
+		BorderSizePixel = 0,
+		LayoutOrder = 1,
+		Parent = previewCol,
+	})
+	Corner(6, preview)
+	Themed(Stroke(T("Stroke"), 1, 0.4, preview), "Color", "Stroke")
+	local hexBox = New("TextBox", {
+		BackgroundColor3 = T("CardHover"),
+		Size = UDim2.new(1, 0, 0, 26),
+		Font = Enum.Font.GothamMedium,
+		Text = ColorToHex(value),
+		PlaceholderText = "#FFFFFF",
+		TextColor3 = T("Text"),
+		TextSize = 11,
+		ClearTextOnFocus = false,
+		LayoutOrder = 2,
+		Parent = previewCol,
+	})
+	Themed(hexBox, "BackgroundColor3", "CardHover")
+	Themed(hexBox, "TextColor3", "Text")
+	Corner(6, hexBox)
+	local rgbLabel = New("TextLabel", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 14),
+		Font = Enum.Font.Gotham,
+		Text = "",
+		TextColor3 = T("SubText"),
+		TextSize = 10,
+		LayoutOrder = 3,
+		Parent = previewCol,
+	})
+	Themed(rgbLabel, "TextColor3", "SubText")
+
+	control.Value = value
+	local open = false
+
+	local function Render(fireCallback)
+		value = Color3.fromHSV(h, s, v)
+		control.Value = value
+		svSquare.BackgroundColor3 = Color3.fromHSV(h, 1, 1)
+		svCursor.Position = UDim2.fromScale(s, 1 - v)
+		hueCursor.Position = UDim2.fromScale(0.5, h)
+		swatch.BackgroundColor3 = value
+		preview.BackgroundColor3 = value
+		hexLabel.Text = ColorToHex(value)
+		hexBox.Text = ColorToHex(value)
+		rgbLabel.Text = string.format("%d, %d, %d",
+			math.floor(value.R * 255 + 0.5),
+			math.floor(value.G * 255 + 0.5),
+			math.floor(value.B * 255 + 0.5))
+		if fireCallback and opts.Callback then task.spawn(opts.Callback, value) end
+	end
+
+	function control:SetValue(newColor)
+		if type(newColor) == "string" then newColor = HexToColor(newColor) end
+		if not newColor then return end
+		h, s, v = newColor:ToHSV()
+		Render(true)
+	end
+
+	function control:GetValue() return value end
+
+	function control:SetOpen(state)
+		open = state
+		Tween(chevron, { Rotation = open and 180 or 0 }, 0.18)
+		if open then
+			panel.Visible = true
+			Tween(panel, { Size = UDim2.new(1, 0, 0, 130) }, 0.22, Enum.EasingStyle.Quart)
+		else
+			Tween(panel, { Size = UDim2.new(1, 0, 0, 0) }, 0.18, Enum.EasingStyle.Quart).Completed:Connect(function()
+				if not open then panel.Visible = false end
+			end)
+		end
+	end
+
+	Drag(svSquare,
+		function(input)
+			local ap, as = svSquare.AbsolutePosition, svSquare.AbsoluteSize
+			s = math.clamp((input.Position.X - ap.X) / math.max(as.X, 1), 0, 1)
+			v = 1 - math.clamp((input.Position.Y - ap.Y) / math.max(as.Y, 1), 0, 1)
+			Render(true)
+		end,
+		function(input)
+			local ap, as = svSquare.AbsolutePosition, svSquare.AbsoluteSize
+			s = math.clamp((input.Position.X - ap.X) / math.max(as.X, 1), 0, 1)
+			v = 1 - math.clamp((input.Position.Y - ap.Y) / math.max(as.Y, 1), 0, 1)
+			Render(true)
+		end)
+
+	Drag(hueBar,
+		function(input)
+			h = math.clamp((input.Position.Y - hueBar.AbsolutePosition.Y) / math.max(hueBar.AbsoluteSize.Y, 1), 0, 1)
+			Render(true)
+		end,
+		function(input)
+			h = math.clamp((input.Position.Y - hueBar.AbsolutePosition.Y) / math.max(hueBar.AbsoluteSize.Y, 1), 0, 1)
+			Render(true)
+		end)
+
+	Connect(hexBox.FocusLost, function()
+		local parsed = HexToColor(hexBox.Text)
+		if parsed then
+			h, s, v = parsed:ToHSV()
+			Render(true)
+		else
+			hexBox.Text = ColorToHex(value)
+		end
+	end)
+
+	OnClick(chip, function() control:SetOpen(not open) end)
+	OnHover(chip,
+		function() Tween(chip, { BackgroundColor3 = T("Stroke") }, 0.12) end,
+		function() Tween(chip, { BackgroundColor3 = T("CardHover") }, 0.15) end)
+
+	Render(false)
+	return RegisterFlag(control, opts.Flag, self._window)
+end
+
+function Section:AddLabel(text)
+	local label = New("TextLabel", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		Font = Enum.Font.Gotham,
+		Text = text or "Label",
+		TextColor3 = T("SubText"),
+		TextSize = 12,
+		TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		LayoutOrder = NextOrder(self),
+		Parent = self._container,
+	})
+	Themed(label, "TextColor3", "SubText")
+	local control = { Instance = label, Type = "Label" }
+	function control:SetText(newText) label.Text = newText end
+	return control
+end
+
+function Section:AddParagraph(opts)
+	opts = opts or {}
+	local root = New("Frame", {
+		BackgroundColor3 = T("Card"),
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BorderSizePixel = 0,
+		LayoutOrder = NextOrder(self),
+		Parent = self._container,
+	})
+	Themed(root, "BackgroundColor3", "Card")
+	Corner(8, root)
+	Themed(Stroke(T("Stroke"), 1, 0.35, root), "Color", "Stroke")
+	Padding(12, root)
+	List(root, { Padding = UDim.new(0, 5) })
+	local title = New("TextLabel", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 16),
+		Font = Enum.Font.GothamMedium,
+		Text = opts.Title or "Paragraph",
+		TextColor3 = T("Text"),
+		TextSize = 14,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		LayoutOrder = 1,
+		Parent = root,
+	})
+	Themed(title, "TextColor3", "Text")
+	local body = New("TextLabel", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		Font = Enum.Font.Gotham,
+		Text = opts.Content or "",
+		TextColor3 = T("SubText"),
+		TextSize = 12,
+		TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		LayoutOrder = 2,
+		Parent = root,
+	})
+	Themed(body, "TextColor3", "SubText")
+	local control = { Instance = root, Type = "Paragraph" }
+	function control:SetTitle(newTitle) title.Text = newTitle end
+	function control:SetContent(newContent) body.Text = newContent end
+	return control
+end
+
+function Section:AddDivider()
+	local divider = New("Frame", {
+		BackgroundColor3 = T("Stroke"),
+		BackgroundTransparency = 0.4,
+		Size = UDim2.new(1, 0, 0, 1),
+		BorderSizePixel = 0,
+		LayoutOrder = NextOrder(self),
+		Parent = self._container,
+	})
+	Themed(divider, "BackgroundColor3", "Stroke")
+	return { Instance = divider, Type = "Divider" }
+end
+
+-- ---------------------------------------------------------------------------
+-- Tab
+-- ---------------------------------------------------------------------------
+
+function Window:AddTab(opts)
+	opts = opts or {}
+	local window = self
+	local index = #self._tabs + 1
+
+	local tab = setmetatable({
+		_window = self,
+		_title = opts.Title or "Tab",
+		_sectionCount = 0,
+		_index = index,
+	}, Tab)
+
+	-- Sidebar button --------------------------------------------------------
+	local button = New("Frame", {
+		Name = opts.Title or "Tab",
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 38),
+		LayoutOrder = index,
+		Parent = self._tabList,
+	})
+	Corner(8, button)
+	local buttonIcon = Icon(opts.Icon or "box", button, 17, "SubText")
+	buttonIcon.Position = UDim2.new(0, 13, 0.5, 0)
+	local buttonLabel = New("TextLabel", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(38, 0),
+		Size = UDim2.new(1, -46, 1, 0),
+		Font = Enum.Font.GothamMedium,
+		Text = opts.Title or "Tab",
+		TextColor3 = T("SubText"),
+		TextSize = 13,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Parent = button,
+	})
+	Themed(buttonLabel, "TextColor3", "SubText")
+	tab._button = button
+	tab._buttonLabel = buttonLabel
+	tab._buttonIcon = buttonIcon
+
+	-- Page ------------------------------------------------------------------
+	local page = New("CanvasGroup", {
+		Name = (opts.Title or "Tab") .. "_Page",
+		BackgroundTransparency = 1,
+		Size = UDim2.fromScale(1, 1),
+		GroupTransparency = 1,
+		Visible = false,
+		Parent = self._pageHolder,
+	})
+	tab._page = page
+
+	local header = New("Frame", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(20, 14),
+		Size = UDim2.new(1, -40, 0, 44),
+		Parent = page,
+	})
+	local titleLabel = New("TextLabel", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, -30, 0, 24),
+		Font = Enum.Font.GothamBold,
+		Text = opts.Title or "Tab",
+		TextColor3 = T("Text"),
+		TextSize = 20,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Parent = header,
+	})
+	Themed(titleLabel, "TextColor3", "Text")
+	local subtitleLabel = New("TextLabel", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(0, 25),
+		Size = UDim2.new(1, -30, 0, 16),
+		Font = Enum.Font.Gotham,
+		Text = opts.Subtitle or "",
+		TextColor3 = T("SubText"),
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Parent = header,
+	})
+	Themed(subtitleLabel, "TextColor3", "SubText")
+	tab._titleLabel = titleLabel
+	tab._subtitleLabel = subtitleLabel
+
+	local scroll = New("ScrollingFrame", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(20, 68),
+		Size = UDim2.new(1, -40, 1, -82),
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ScrollBarThickness = 3,
+		ScrollBarImageColor3 = T("Stroke"),
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		ElasticBehavior = Enum.ElasticBehavior.Never,
+		BorderSizePixel = 0,
+		Parent = page,
+	})
+	Themed(scroll, "ScrollBarImageColor3", "Stroke")
+	tab._scroll = scroll
+	tab._list = New("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, -4, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		Parent = scroll,
+	})
+	List(tab._list, { Padding = UDim.new(0, 8) })
+	Padding(2, tab._list, { PaddingBottom = UDim.new(0, 16) })
+
+	-- Empty state -----------------------------------------------------------
+	local empty = New("Frame", {
+		BackgroundTransparency = 1,
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(240, 110),
+		Visible = true,
+		Parent = page,
+	})
+	local emptyIconHolder = New("Frame", {
+		BackgroundTransparency = 1,
+		AnchorPoint = Vector2.new(0.5, 0),
+		Position = UDim2.new(0.5, 0, 0, 0),
+		Size = UDim2.fromOffset(40, 40),
+		Parent = empty,
+	})
+	Icon(opts.EmptyIcon or "box", emptyIconHolder, 38, "Stroke")
+	local emptyTitle = New("TextLabel", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(0, 52),
+		Size = UDim2.new(1, 0, 0, 18),
+		Font = Enum.Font.GothamMedium,
+		Text = opts.EmptyTitle or "Nothing here yet",
+		TextColor3 = T("SubText"),
+		TextSize = 14,
+		Parent = empty,
+	})
+	Themed(emptyTitle, "TextColor3", "SubText")
+	local emptyDesc = New("TextLabel", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(0, 74),
+		Size = UDim2.new(1, 0, 0, 30),
+		Font = Enum.Font.Gotham,
+		Text = opts.EmptyDescription or "Elements added to this tab will appear here.",
+		TextColor3 = T("SubText"),
+		TextTransparency = 0.35,
+		TextSize = 11,
+		TextWrapped = true,
+		Parent = empty,
+	})
+	Themed(emptyDesc, "TextColor3", "SubText")
+	tab._empty = empty
+
+	OnClick(button, function() window:SelectTab(tab) end)
+	OnHover(button,
+		function()
+			if window._activeTab ~= tab then
+				Tween(buttonLabel, { TextColor3 = T("Text") }, 0.12)
+				Tween(buttonIcon, { GroupColor3 = T("Text") }, 0.12)
+			end
+		end,
+		function()
+			if window._activeTab ~= tab then
+				Tween(buttonLabel, { TextColor3 = T("SubText") }, 0.15)
+				Tween(buttonIcon, { GroupColor3 = T("SubText") }, 0.15)
+			end
+		end)
+
+	table.insert(self._tabs, tab)
+	if index == 1 then
+		self:SelectTab(tab, true)
+	end
+	return tab
+end
+
+function Tab:SetTitle(title)
+	self._title = title
+	self._titleLabel.Text = title
+	self._buttonLabel.Text = title
+end
+
+function Tab:SetSubtitle(subtitle)
+	self._subtitleLabel.Text = subtitle
+end
+
+function Window:SelectTab(tab, instant)
+	if self._activeTab == tab then return end
+	local previous = self._activeTab
+	self._activeTab = tab
+
+	-- Sidebar highlight + accent bar
+	local targetY = (tab._index - 1) * 44
+	if instant then
+		self._tabHighlight.Position = UDim2.new(0, 0, 0, targetY)
+		self._tabAccentBar.Position = UDim2.new(0, -12, 0, targetY + 9)
+	else
+		Tween(self._tabHighlight, { Position = UDim2.new(0, 0, 0, targetY) }, 0.25, Enum.EasingStyle.Quart)
+		Tween(self._tabAccentBar, { Position = UDim2.new(0, -12, 0, targetY + 9) }, 0.25, Enum.EasingStyle.Quart)
+	end
+
+	for _, other in ipairs(self._tabs) do
+		local active = other == tab
+		Tween(other._buttonLabel, { TextColor3 = active and T("Text") or T("SubText") }, 0.15)
+		Tween(other._buttonIcon, { GroupColor3 = active and T("Accent") or T("SubText") }, 0.15)
+	end
+
+	-- Page transition
+	if previous then
+		local oldPage = previous._page
+		Tween(oldPage, { GroupTransparency = 1, Position = UDim2.fromOffset(0, 6) }, 0.14).Completed:Connect(function()
+			if self._activeTab ~= previous then oldPage.Visible = false end
+		end)
+	end
+	local page = tab._page
+	page.Visible = true
+	page.Position = UDim2.fromOffset(0, instant and 0 or 8)
+	if instant then
+		page.GroupTransparency = 0
+		page.Position = UDim2.fromOffset(0, 0)
+	else
+		Tween(page, { GroupTransparency = 0, Position = UDim2.fromOffset(0, 0) }, 0.2, Enum.EasingStyle.Quart)
+	end
+end
+
+-- ---------------------------------------------------------------------------
+-- Notifications
+-- ---------------------------------------------------------------------------
+
+local NOTIF_TYPES = {
+	info = { Color = "Info", Icon = "info" },
+	success = { Color = "Success", Icon = "check" },
+	warning = { Color = "Warning", Icon = "alert" },
+	error = { Color = "Error", Icon = "x" },
+}
+
+function Window:Notify(opts)
+	opts = opts or {}
+	local window = self
+	local kind = NOTIF_TYPES[opts.Type or "info"] or NOTIF_TYPES.info
+	local duration = opts.Duration or 4
+	local colorKey = kind.Color
+
+	local slot = New("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		ClipsDescendants = false,
+		Parent = self._notifHolder,
+	})
+	local toast = New("CanvasGroup", {
+		BackgroundColor3 = T("Card"),
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		GroupTransparency = 1,
+		Position = UDim2.fromOffset(40, 0),
+		BorderSizePixel = 0,
+		Parent = slot,
+	})
+	Themed(toast, "BackgroundColor3", "Card")
+	Corner(8, toast)
+	Themed(Stroke(T("Stroke"), 1, 0.3, toast), "Color", "Stroke")
+	Padding(12, toast)
+	List(toast, { Padding = UDim.new(0, 4) })
+
+	local accentBar = New("Frame", {
+		BackgroundColor3 = T(colorKey),
+		Position = UDim2.fromOffset(-12, -12),
+		Size = UDim2.new(0, 3, 1, 24),
+		BorderSizePixel = 0,
+		Parent = toast,
+	})
+	Themed(accentBar, "BackgroundColor3", colorKey)
+
+	local topRow = New("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 18),
+		LayoutOrder = 1,
+		Parent = toast,
+	})
+	local iconHolder = New("Frame", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(0, 1),
+		Size = UDim2.fromOffset(16, 16),
+		Parent = topRow,
+	})
+	Icon(opts.Icon or kind.Icon, iconHolder, 15, colorKey)
+	local titleLabel = New("TextLabel", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(24, 0),
+		Size = UDim2.new(1, -46, 1, 0),
+		Font = Enum.Font.GothamBold,
+		Text = opts.Title or "Notification",
+		TextColor3 = T("Text"),
+		TextSize = 13,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Parent = topRow,
+	})
+	Themed(titleLabel, "TextColor3", "Text")
+	local closeHolder = New("Frame", {
+		BackgroundTransparency = 1,
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, 0, 0.5, 0),
+		Size = UDim2.fromOffset(16, 16),
+		Parent = topRow,
+	})
+	local closeIcon = Icon("x", closeHolder, 12, "SubText")
+	local notification
+	OnClick(closeHolder, function()
+		if notification then notification:Dismiss() end
+	end)
+	OnHover(closeHolder,
+		function() Tween(closeIcon, { GroupColor3 = T("Text") }, 0.12) end,
+		function() Tween(closeIcon, { GroupColor3 = T("SubText") }, 0.15) end)
+
+	if opts.Content then
+		local content = New("TextLabel", {
+			BackgroundTransparency = 1,
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			Font = Enum.Font.Gotham,
+			Text = opts.Content,
+			TextColor3 = T("SubText"),
+			TextSize = 12,
+			TextWrapped = true,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			LayoutOrder = 2,
+			Parent = toast,
+		})
+		Themed(content, "TextColor3", "SubText")
+	end
+
+	local progressTrack = New("Frame", {
+		BackgroundColor3 = T("Stroke"),
+		BackgroundTransparency = 0.5,
+		Size = UDim2.new(1, 0, 0, 3),
+		BorderSizePixel = 0,
+		LayoutOrder = 3,
+		Parent = toast,
+	})
+	Themed(progressTrack, "BackgroundColor3", "Stroke")
+	Corner(2, progressTrack)
+	local progress = New("Frame", {
+		BackgroundColor3 = T(colorKey),
+		Size = UDim2.fromScale(1, 1),
+		BorderSizePixel = 0,
+		Parent = progressTrack,
+	})
+	Themed(progress, "BackgroundColor3", colorKey)
+	Corner(2, progress)
+
+	-- Stack management ------------------------------------------------------
+	notification = { Instance = slot, _toast = toast, _dead = false }
+
+	function notification:Dismiss()
+		if self._dead then return end
+		self._dead = true
+		for i, n in ipairs(window._notifications) do
+			if n == self then
+				table.remove(window._notifications, i)
+				break
+			end
+		end
+		Tween(toast, { GroupTransparency = 1, Position = UDim2.fromOffset(40, 0) }, 0.2)
+		task.delay(0.22, function() slot:Destroy() end)
+	end
+
+	table.insert(window._notifications, notification)
+	if #window._notifications > 5 then
+		window._notifications[1]:Dismiss()
+	end
+
+	-- Slide in
+	Tween(toast, { GroupTransparency = 0, Position = UDim2.fromOffset(0, 0) }, 0.25, Enum.EasingStyle.Quart)
+
+	-- Progress + auto dismiss (pauses on hover)
+	if Zephyr.Animations then
+		local progressTween = Tween(progress, { Size = UDim2.fromScale(0, 1) }, duration, Enum.EasingStyle.Linear)
+		OnHover(toast,
+			function() progressTween:Pause() end,
+			function() progressTween:Play() end)
+		progressTween.Completed:Connect(function(state)
+			if state == Enum.PlaybackState.Completed then
+				notification:Dismiss()
+			end
+		end)
+	else
+		task.delay(duration, function() notification:Dismiss() end)
+	end
+
+	return notification
+end
+
+-- ---------------------------------------------------------------------------
+-- Dialog
+-- ---------------------------------------------------------------------------
+
+function Window:Dialog(opts)
+	opts = opts or {}
+	local window = self
+	if self._dialog then
+		self._dialog:Close()
+	end
+
+	local overlay = New("CanvasGroup", {
+		BackgroundColor3 = T("Overlay"),
+		BackgroundTransparency = 0.45,
+		Size = UDim2.fromScale(1, 1),
+		GroupTransparency = 1,
+		ZIndex = 30,
+		Parent = self._gui,
+	})
+	Themed(overlay, "BackgroundColor3", "Overlay")
+
+	local card = New("Frame", {
+		BackgroundColor3 = T("Card"),
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.new(0, 340, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		ZIndex = 31,
+		BorderSizePixel = 0,
+		Parent = overlay,
+	})
+	Themed(card, "BackgroundColor3", "Card")
+	Corner(12, card)
+	Themed(Stroke(T("Stroke"), 1, 0.2, card), "Color", "Stroke")
+	Padding(18, card)
+	List(card, { Padding = UDim.new(0, 10) })
+	local cardScale = New("UIScale", { Scale = 0.92, Parent = card })
+
+	local title = New("TextLabel", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 20),
+		Font = Enum.Font.GothamBold,
+		Text = opts.Title or "Dialog",
+		TextColor3 = T("Text"),
+		TextSize = 16,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		LayoutOrder = 1,
+		Parent = card,
+	})
+	Themed(title, "TextColor3", "Text")
+	local content = New("TextLabel", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		Font = Enum.Font.Gotham,
+		Text = opts.Content or "",
+		TextColor3 = T("SubText"),
+		TextSize = 13,
+		TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		LayoutOrder = 2,
+		Parent = card,
+	})
+	Themed(content, "TextColor3", "SubText")
+
+	local buttonRow = New("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 32),
+		LayoutOrder = 3,
+		Parent = card,
+	})
+	List(buttonRow, {
+		FillDirection = Enum.FillDirection.Horizontal,
+		HorizontalAlignment = Enum.HorizontalAlignment.Right,
+		VerticalAlignment = Enum.VerticalAlignment.Center,
+		Padding = UDim.new(0, 8),
+	})
+
+	local dialog = { Instance = overlay }
+	local closed = false
+
+	function dialog:Close()
+		if closed then return end
+		closed = true
+		Tween(overlay, { GroupTransparency = 1 }, 0.16)
+		Tween(cardScale, { Scale = 0.94 }, 0.16)
+		task.delay(0.18, function() overlay:Destroy() end)
+		if window._dialog == dialog then window._dialog = nil end
+	end
+
+	for _, buttonOpts in ipairs(opts.Buttons or { { Title = "OK" } }) do
+		local primary = buttonOpts.Primary == true
+		local btn = New("TextButton", {
+			BackgroundColor3 = primary and T("Accent") or T("CardHover"),
+			Size = UDim2.fromOffset(0, 30),
+			AutomaticSize = Enum.AutomaticSize.X,
+			Font = Enum.Font.GothamMedium,
+			Text = "   " .. (buttonOpts.Title or "Button") .. "   ",
+			TextColor3 = primary and T("AccentText") or T("Text"),
+			TextSize = 13,
+			AutoButtonColor = false,
+			ZIndex = 32,
+			Parent = buttonRow,
+		})
+		Themed(btn, "BackgroundColor3", primary and "Accent" or "CardHover")
+		Themed(btn, "TextColor3", primary and "AccentText" or "Text")
+		Corner(8, btn)
+		local btnScale = New("UIScale", { Scale = 1, Parent = btn })
+		OnHover(btn,
+			function() Tween(btnScale, { Scale = 1.04 }, 0.1) end,
+			function() Tween(btnScale, { Scale = 1 }, 0.12) end)
+		Connect(btn.MouseButton1Click, function()
+			dialog:Close()
+			if buttonOpts.Callback then task.spawn(buttonOpts.Callback) end
+		end)
+	end
+
+	if opts.Dismissable ~= false then
+		OnClick(overlay, function(input)
+			-- Only dismiss when clicking the dimmed area, not the card.
+			local pos = Vector2.new(input.Position.X, input.Position.Y)
+			local ap, as = card.AbsolutePosition, card.AbsoluteSize
+			if pos.X < ap.X or pos.X > ap.X + as.X or pos.Y < ap.Y or pos.Y > ap.Y + as.Y then
+				dialog:Close()
+			end
+		end)
+	end
+
+	Tween(overlay, { GroupTransparency = 0 }, 0.18)
+	Tween(cardScale, { Scale = 1 }, 0.24, Enum.EasingStyle.Back)
+	self._dialog = dialog
+	return dialog
+end
+
+-- ---------------------------------------------------------------------------
+-- Config system
+-- ---------------------------------------------------------------------------
+
+local function SerializeControl(control)
+	local kind = control.Type
+	if kind == "Toggle" or kind == "Slider" or kind == "Stepper" or kind == "Textbox" then
+		return control.Value
+	elseif kind == "Dropdown" then
+		return control.Value
+	elseif kind == "Keybind" then
+		return control.Value and control.Value.Name or "None"
+	elseif kind == "ColorPicker" then
+		return ColorToHex(control.Value)
+	end
+	return nil
+end
+
+local function DeserializeControl(control, data)
+	local kind = control.Type
+	if kind == "Toggle" then
+		control:SetValue(data == true)
+	elseif kind == "Slider" or kind == "Stepper" then
+		control:SetValue(tonumber(data) or control.Value)
+	elseif kind == "Dropdown" or kind == "Textbox" then
+		control:SetValue(data)
+	elseif kind == "Keybind" then
+		control:SetValue(data)
+	elseif kind == "ColorPicker" then
+		control:SetValue(data)
+	end
+end
+
+function Window:_ensureFolder()
+	if not FileIO.available then return false end
+	if FileIO.isfolder and FileIO.makefolder then
+		if not FileIO.isfolder(self.ConfigFolder) then
+			FileIO.makefolder(self.ConfigFolder)
+		end
+	end
+	return true
+end
+
+function Window:ListConfigs()
+	if not FileIO.available or not FileIO.listfiles then
+		local names = {}
+		for name in pairs(MemoryConfigs) do table.insert(names, name) end
+		table.sort(names)
+		return names
+	end
+	self:_ensureFolder()
+	local names = {}
+	local ok, files = pcall(FileIO.listfiles, self.ConfigFolder)
+	if ok and type(files) == "table" then
+		for _, path in ipairs(files) do
+			local name = tostring(path):match("([^/\\]+)%.json$")
+			if name then table.insert(names, name) end
+		end
+	end
+	table.sort(names)
+	return names
+end
+
+function Window:SaveConfig(name)
+	name = tostring(name or ""):gsub("[^%w_%- ]", "")
+	if name == "" then
+		self:Notify({ Title = "Config", Content = "Enter a config name first.", Type = "warning" })
+		return false
+	end
+	local data = {}
+	for flag, control in pairs(Zephyr.Flags) do
+		local ok, value = pcall(SerializeControl, control)
+		if ok and value ~= nil then data[flag] = value end
+	end
+	local encoded = HttpService:JSONEncode(data)
+	if FileIO.available then
+		self:_ensureFolder()
+		local ok, err = pcall(FileIO.write, self.ConfigFolder .. "/" .. name .. ".json", encoded)
+		if not ok then
+			self:Notify({ Title = "Config", Content = "Save failed: " .. tostring(err), Type = "error" })
+			return false
+		end
+	else
+		MemoryConfigs[name] = encoded
+	end
+	self:Notify({ Title = "Config saved", Content = '"' .. name .. '" was saved.', Type = "success" })
+	return true
+end
+
+function Window:LoadConfig(name)
+	name = tostring(name or "")
+	local encoded
+	if FileIO.available and FileIO.isfile then
+		local path = self.ConfigFolder .. "/" .. name .. ".json"
+		if not FileIO.isfile(path) then
+			self:Notify({ Title = "Config", Content = '"' .. name .. '" was not found.', Type = "warning" })
+			return false
+		end
+		local ok, content = pcall(FileIO.read, path)
+		if not ok then return false end
+		encoded = content
+	else
+		encoded = MemoryConfigs[name]
+		if not encoded then
+			self:Notify({ Title = "Config", Content = '"' .. name .. '" was not found.', Type = "warning" })
+			return false
+		end
+	end
+	local ok, data = pcall(function() return HttpService:JSONDecode(encoded) end)
+	if not ok or type(data) ~= "table" then
+		self:Notify({ Title = "Config", Content = "Config file is corrupted.", Type = "error" })
+		return false
+	end
+	local applied = 0
+	for flag, value in pairs(data) do
+		local control = Zephyr.Flags[flag]
+		if control then
+			local success = pcall(DeserializeControl, control, value)
+			if success then applied = applied + 1 end
+		end
+	end
+	self:Notify({ Title = "Config loaded", Content = '"' .. name .. '" applied (' .. applied .. " values).", Type = "success" })
+	return true
+end
+
+function Window:DeleteConfig(name)
+	name = tostring(name or "")
+	if FileIO.available and FileIO.delfile and FileIO.isfile then
+		local path = self.ConfigFolder .. "/" .. name .. ".json"
+		if FileIO.isfile(path) then
+			pcall(FileIO.delfile, path)
+		end
+	else
+		MemoryConfigs[name] = nil
+	end
+	self:Notify({ Title = "Config deleted", Content = '"' .. name .. '" was removed.', Type = "info" })
+	return true
+end
+
+function Window:SetAutoload(name)
+	self._autoload = name
+	if FileIO.available then
+		self:_ensureFolder()
+		local path = self.ConfigFolder .. "/autoload.txt"
+		if name and name ~= "" then
+			pcall(FileIO.write, path, name)
+		elseif FileIO.delfile and FileIO.isfile and FileIO.isfile(path) then
+			pcall(FileIO.delfile, path)
+		end
+	end
+end
+
+function Window:LoadAutoload()
+	if not FileIO.available or not FileIO.isfile or not FileIO.read then return false end
+	local path = self.ConfigFolder .. "/autoload.txt"
+	if FileIO.isfile(path) then
+		local ok, name = pcall(FileIO.read, path)
+		if ok and name and name ~= "" then
+			return self:LoadConfig(name)
+		end
+	end
+	return false
+end
+
+-- ---------------------------------------------------------------------------
+-- Window
+-- ---------------------------------------------------------------------------
+
+function Window:SetTheme(themeOrName)
+	local theme = themeOrName
+	if type(themeOrName) == "string" then
+		theme = Zephyr.Themes[themeOrName] or Zephyr.Themes.Amethyst
+	end
+	if type(theme) ~= "table" then return end
+	local merged = MakeTheme(theme)
+	Zephyr._CurrentTheme = merged
+	self.Theme = merged
+	ApplyTheme(merged, true)
+end
+
+function Window:SetAccent(color)
+	if type(color) == "string" then color = HexToColor(color) end
+	if not color then return end
+	local theme = {}
+	for key, value in pairs(Zephyr._CurrentTheme) do theme[key] = value end
+	theme.Accent = color
+	theme.AccentText = Luminance(color) > 0.55
+		and Color3.fromRGB(22, 16, 28)
+		or Color3.fromRGB(245, 243, 250)
+	Zephyr._CurrentTheme = theme
+	self.Theme = theme
+	ApplyTheme(theme, true)
+end
+
+function Window:_updateScale()
+	local viewport = Camera.ViewportSize
+	local auto = math.min(1, (viewport.X - 32) / self._size.X, (viewport.Y - 32) / self._size.Y)
+	auto = math.max(auto, 0.4)
+	self._autoScale = auto
+	self._rootScale.Scale = auto * (self._manualScale or 1)
+end
+
+function Window:SetScale(scale)
+	self._manualScale = math.clamp(scale, 0.5, 1.5)
+	self:_updateScale()
+end
+
+function Window:Toggle(state)
+	local show = state
+	if show == nil then show = not self._visible end
+	if show == self._visible then return end
+	self._visible = show
+	self._unlockMouse.Visible = show
+
+	if show then
+		self._root.Visible = true
+		Tween(self._root, { GroupTransparency = 0 }, 0.22)
+		Tween(self._openScale, { Scale = 1 }, 0.26, Enum.EasingStyle.Back)
+	else
+		Tween(self._root, { GroupTransparency = 1 }, 0.18)
+		Tween(self._openScale, { Scale = 0.94 }, 0.18).Completed:Connect(function()
+			if not self._visible then self._root.Visible = false end
+		end)
+	end
+	if self._dim then
+		Tween(self._dim, { BackgroundTransparency = show and 0.5 or 1 }, 0.2)
+	end
+end
+
+function Window:Destroy()
+	if self._destroyed then return end
+	self._destroyed = true
+	for _, callback in ipairs(self._onDestroy) do
+		pcall(callback)
+	end
+	for _, flag in ipairs(self._flags) do
+		if Zephyr.Flags[flag] and Zephyr.Flags[flag]._window == self then
+			Zephyr.Flags[flag] = nil
+		end
+	end
+	for _, connection in ipairs(Connections) do
+		pcall(function() connection:Disconnect() end)
+	end
+	Connections = {}
+	self._gui:Destroy()
+end
+
+function Window:OnDestroy(callback)
+	table.insert(self._onDestroy, callback)
+end
+
+-- ---------------------------------------------------------------------------
+-- Built-in settings tab
+-- ---------------------------------------------------------------------------
+
+local function BuildSettingsTab(window)
+	local tab = window:AddTab({ Title = "Settings", Subtitle = "Make it yours", Icon = "gear" })
+
+	local appearance = tab:AddSection("Appearance")
+	local themeNames = {}
+	for name in pairs(Zephyr.Themes) do
+		if name ~= "Dark" then table.insert(themeNames, name) end
+	end
+	table.sort(themeNames)
+
+	appearance:AddDropdown({
+		Title = "Theme",
+		Description = "Live-preview every color preset.",
+		Options = themeNames,
+		Default = window._themeName,
+		Flag = "Zephyr_Theme",
+		Callback = function(value) window:SetTheme(value) end,
+	})
+	appearance:AddColorPicker({
+		Title = "Accent color",
+		Description = "Recolors buttons, toggles, sliders and highlights.",
+		Default = window.Theme.Accent,
+		Flag = "Zephyr_Accent",
+		Callback = function(color) window:SetAccent(color) end,
+	})
+	appearance:AddToggle({
+		Title = "Animations",
+		Description = "Turn off for maximum performance.",
+		Default = true,
+		Flag = "Zephyr_Animations",
+		Callback = function(value) Zephyr.Animations = value end,
+	})
+	appearance:AddSlider({
+		Title = "Interface scale",
+		Description = "Resize the whole window.",
+		Min = 75, Max = 125, Default = 100, Suffix = "%",
+		Flag = "Zephyr_Scale",
+		Callback = function(value) window:SetScale(value / 100) end,
+	})
+
+	local menu = tab:AddSection("Menu")
+	menu:AddKeybind({
+		Title = "Toggle key",
+		Description = "Show or hide the interface.",
+		Default = window._toggleKey,
+		Flag = "Zephyr_ToggleKey",
+		Callback = function(key)
+			window._toggleKey = key
+			window._hintKey.Text = KeyName(key)
+		end,
+	})
+
+	local configs = tab:AddSection("Configuration")
+	local nameBox = configs:AddTextbox({
+		Title = "Config name",
+		Description = "Used when saving a new config.",
+		Placeholder = "my config",
+	})
+	local configDropdown = configs:AddDropdown({
+		Title = "Saved configs",
+		Description = "Pick a config to load or delete.",
+		Options = window:ListConfigs(),
+		Placeholder = "No configs yet",
+	})
+
+	local function SelectedConfig()
+		local picked = configDropdown:GetValue()
+		if picked and picked ~= "" then return picked end
+		local typed = nameBox:GetValue()
+		if typed and typed ~= "" then return typed end
+		return nil
+	end
+
+	local function Refresh()
+		local list = window:ListConfigs()
+		configDropdown:SetOptions(list)
+		if #list > 0 and not configDropdown:GetValue() then
+			configDropdown:SetValue(list[1])
+		end
+	end
+
+	local actions = tab:AddSection("Actions")
+	actions:AddButton({
+		Title = "Save config",
+		Description = "Store every flagged control to disk.",
+		Icon = "save",
+		Primary = true,
+		Callback = function()
+			local name = nameBox:GetValue()
+			if name == "" then name = SelectedConfig() end
+			if not name then
+				window:Notify({ Title = "Config", Content = "Enter a config name first.", Type = "warning" })
+				return
+			end
+			if window:SaveConfig(name) then Refresh() end
+		end,
+	})
+	actions:AddButton({
+		Title = "Load config",
+		Description = "Apply a saved config instantly.",
+		Icon = "folder",
+		Callback = function()
+			local name = SelectedConfig()
+			if not name then
+				window:Notify({ Title = "Config", Content = "Pick or type a config name.", Type = "warning" })
+				return
+			end
+			window:LoadConfig(name)
+		end,
+	})
+	actions:AddButton({
+		Title = "Delete config",
+		Icon = "trash",
+		Callback = function()
+			local name = SelectedConfig()
+			if not name then return end
+			window:Dialog({
+				Title = "Delete config?",
+				Content = '"' .. name .. '" will be permanently removed.',
+				Buttons = {
+					{ Title = "Cancel" },
+					{ Title = "Delete", Primary = true, Callback = function()
+						window:DeleteConfig(name)
+						Refresh()
+					end },
+				},
+			})
+		end,
+	})
+	actions:AddButton({
+		Title = "Refresh list",
+		Icon = "search",
+		Callback = Refresh,
+	})
+	configs:AddToggle({
+		Title = "Auto-load on start",
+		Description = "Automatically apply the selected config next launch.",
+		Default = false,
+		Callback = function(value)
+			if value then
+				local name = SelectedConfig()
+				if name then
+					window:SetAutoload(name)
+					window:Notify({ Title = "Auto-load", Content = '"' .. name .. '" will load on start.', Type = "success" })
+				else
+					window:Notify({ Title = "Auto-load", Content = "Select a config first.", Type = "warning" })
+				end
+			else
+				window:SetAutoload(nil)
+			end
+		end,
+	})
+
+	local about = tab:AddSection("About")
+	about:AddParagraph({
+		Title = "Zephyr UI v" .. Zephyr.Version,
+		Content = "A beautiful, fully animated UI library. Zero external assets — every icon is drawn in code. File API: "
+			.. (FileIO.available and "available (configs save to disk)." or "unavailable (configs stay in memory this session)."),
+	})
+	about:AddButton({
+		Title = "Unload",
+		Description = "Destroy the interface and clean up.",
+		Icon = "power",
+		Callback = function()
+			window:Dialog({
+				Title = "Unload Zephyr?",
+				Content = "The interface will be destroyed. Unsaved config changes are kept only if you saved them.",
+				Buttons = {
+					{ Title = "Cancel" },
+					{ Title = "Unload", Primary = true, Callback = function() window:Destroy() end },
+				},
+			})
+		end,
+	})
+
+	return tab
+end
+
+-- ---------------------------------------------------------------------------
+-- CreateWindow
+-- ---------------------------------------------------------------------------
+
+function Zephyr:CreateWindow(opts)
+	opts = opts or {}
+
+	local themeName = opts.Theme or "Amethyst"
+	if themeName == "Dark" then themeName = "Amethyst" end
+	local theme = Zephyr.Themes[themeName] or Zephyr.Themes.Amethyst
+	if type(opts.Theme) == "table" then theme = MakeTheme(opts.Theme) end
+	if opts.Accent then
+		theme = MakeTheme(theme)
+		local accent = opts.Accent
+		if type(accent) == "string" then accent = HexToColor(accent) or theme.Accent end
+		theme.Accent = accent
+		theme.AccentText = Luminance(accent) > 0.55
+			and Color3.fromRGB(22, 16, 28)
+			or Color3.fromRGB(245, 243, 250)
+	end
+	Zephyr._CurrentTheme = theme
+
+	local window = setmetatable({
+		Title = opts.Title or "Zephyr",
+		Subtitle = opts.Subtitle or "",
+		Theme = theme,
+		ConfigFolder = opts.ConfigFolder or "ZephyrConfigs",
+		_tabs = {},
+		_flags = {},
+		_notifications = {},
+		_onDestroy = {},
+		_visible = true,
+		_destroyed = false,
+		_toggleKey = opts.ToggleKey or Enum.KeyCode.RightControl,
+		_themeName = type(themeName) == "string" and themeName or "Amethyst",
+		_manualScale = 1,
+		_size = opts.Size or Vector2.new(640, 400),
+	}, Window)
+
+	-- ScreenGui -------------------------------------------------------------
+	local parent = GetGuiParent()
+	local existing = parent:FindFirstChild("ZephyrUI")
+	if existing then existing:Destroy() end
+
+	local gui = New("ScreenGui", {
+		Name = "ZephyrUI",
+		ResetOnSpawn = false,
+		IgnoreGuiInset = true,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+		DisplayOrder = 999,
+		Parent = parent,
+	})
+	pcall(function()
+		if syn and syn.protect_gui then syn.protect_gui(gui) end
+	end)
+	window._gui = gui
+
+	-- Optional background dim
+	if opts.DimBackground then
+		window._dim = New("Frame", {
+			BackgroundColor3 = Color3.new(0, 0, 0),
+			BackgroundTransparency = 1,
+			Size = UDim2.fromScale(1, 1),
+			ZIndex = 0,
+			Parent = gui,
+		})
+		Tween(window._dim, { BackgroundTransparency = 0.5 }, 0.3)
+	end
+
+	-- Mouse unlock (frees the cursor while the UI is open)
+	window._unlockMouse = New("TextButton", {
+		Text = "",
+		Modal = true,
+		BackgroundTransparency = 1,
+		Size = UDim2.fromScale(1, 1),
+		ZIndex = 0,
+		Parent = gui,
+	})
+
+	-- Root window -----------------------------------------------------------
+	local root = New("CanvasGroup", {
+		Name = "Window",
+		BackgroundColor3 = theme.Background,
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(window._size.X, window._size.Y),
+		GroupTransparency = 1,
+		ClipsDescendants = true,
+		ZIndex = 2,
+		BorderSizePixel = 0,
+		Parent = gui,
+	})
+	Themed(root, "BackgroundColor3", "Background")
+	Corner(12, root)
+	Themed(Stroke(theme.Stroke, 1, 0.25, root), "Color", "Stroke")
+	window._root = root
+	window._openScale = New("UIScale", { Scale = 0.94, Parent = root })
+	window._rootScale = New("UIScale", { Scale = 1, Parent = root })
+
+	-- Sidebar ---------------------------------------------------------------
+	local sidebar = New("Frame", {
+		BackgroundColor3 = theme.Sidebar,
+		Size = UDim2.new(0, 172, 1, 0),
+		BorderSizePixel = 0,
+		Parent = root,
+	})
+	Themed(sidebar, "BackgroundColor3", "Sidebar")
+	window._sidebar = sidebar
+
+	local divider = New("Frame", {
+		BackgroundColor3 = theme.Stroke,
+		BackgroundTransparency = 0.4,
+		Position = UDim2.new(1, 0, 0, 0),
+		Size = UDim2.new(0, 1, 1, 0),
+		BorderSizePixel = 0,
+		Parent = sidebar,
+	})
+	Themed(divider, "BackgroundColor3", "Stroke")
+
+	local logoHolder = New("Frame", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(16, 16),
+		Size = UDim2.fromOffset(28, 28),
+		Parent = sidebar,
+	})
+	Icon(opts.Icon or "wind", logoHolder, 27, "Accent")
+	local logoTitle = New("TextLabel", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(52, 15),
+		Size = UDim2.new(1, -62, 0, 18),
+		Font = Enum.Font.GothamBold,
+		Text = window.Title,
+		TextColor3 = theme.Text,
+		TextSize = 16,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Parent = sidebar,
+	})
+	Themed(logoTitle, "TextColor3", "Text")
+	local logoSubtitle = New("TextLabel", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(52, 33),
+		Size = UDim2.new(1, -62, 0, 14),
+		Font = Enum.Font.Gotham,
+		Text = window.Subtitle,
+		TextColor3 = theme.SubText,
+		TextSize = 11,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Parent = sidebar,
+	})
+	Themed(logoSubtitle, "TextColor3", "SubText")
+
+	local sidebarDivider = New("Frame", {
+		BackgroundColor3 = theme.Stroke,
+		BackgroundTransparency = 0.4,
+		Position = UDim2.fromOffset(12, 60),
+		Size = UDim2.new(1, -24, 0, 1),
+		BorderSizePixel = 0,
+		Parent = sidebar,
+	})
+	Themed(sidebarDivider, "BackgroundColor3", "Stroke")
+
+	local tabList = New("Frame", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(12, 74),
+		Size = UDim2.new(1, -24, 1, -130),
+		Parent = sidebar,
+	})
+	window._tabList = tabList
+	List(tabList, { Padding = UDim.new(0, 6) })
+
+	local tabHighlight = New("Frame", {
+		BackgroundColor3 = theme.Card,
+		BackgroundTransparency = 0.45,
+		Size = UDim2.new(1, 0, 0, 38),
+		ZIndex = 0,
+		BorderSizePixel = 0,
+		Parent = tabList,
+	})
+	Themed(tabHighlight, "BackgroundColor3", "Card")
+	Corner(8, tabHighlight)
+	window._tabHighlight = tabHighlight
+
+	local tabAccentBar = New("Frame", {
+		BackgroundColor3 = theme.Accent,
+		Position = UDim2.new(0, -12, 0, 9),
+		Size = UDim2.fromOffset(3, 20),
+		BorderSizePixel = 0,
+		Parent = tabList,
+	})
+	Themed(tabAccentBar, "BackgroundColor3", "Accent")
+	Corner(2, tabAccentBar)
+	window._tabAccentBar = tabAccentBar
+
+	-- Hint chip ("RCtrl to hide")
+	local hint = New("Frame", {
+		BackgroundColor3 = theme.Card,
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.new(0, 12, 1, -12),
+		Size = UDim2.fromOffset(0, 26),
+		AutomaticSize = Enum.AutomaticSize.X,
+		BorderSizePixel = 0,
+		Parent = sidebar,
+	})
+	Themed(hint, "BackgroundColor3", "Card")
+	Corner(6, hint)
+	Padding(6, hint, { PaddingTop = UDim.new(0, 0), PaddingBottom = UDim.new(0, 0) })
+	List(hint, {
+		FillDirection = Enum.FillDirection.Horizontal,
+		VerticalAlignment = Enum.VerticalAlignment.Center,
+		Padding = UDim.new(0, 6),
+	})
+	local hintKeyChip = New("Frame", {
+		BackgroundColor3 = theme.CardHover,
+		Size = UDim2.fromOffset(0, 18),
+		AutomaticSize = Enum.AutomaticSize.X,
+		LayoutOrder = 1,
+		BorderSizePixel = 0,
+		Parent = hint,
+	})
+	Themed(hintKeyChip, "BackgroundColor3", "CardHover")
+	Corner(4, hintKeyChip)
+	Padding(4, hintKeyChip, { PaddingTop = UDim.new(0, 0), PaddingBottom = UDim.new(0, 0) })
+	local hintKey = New("TextLabel", {
+		BackgroundTransparency = 1,
+		Size = UDim2.fromOffset(0, 18),
+		AutomaticSize = Enum.AutomaticSize.X,
+		Font = Enum.Font.GothamMedium,
+		Text = KeyName(window._toggleKey),
+		TextColor3 = theme.Text,
+		TextSize = 10,
+		LayoutOrder = 1,
+		Parent = hintKeyChip,
+	})
+	Themed(hintKey, "TextColor3", "Text")
+	window._hintKey = hintKey
+	local hintLabel = New("TextLabel", {
+		BackgroundTransparency = 1,
+		Size = UDim2.fromOffset(0, 18),
+		AutomaticSize = Enum.AutomaticSize.X,
+		Font = Enum.Font.Gotham,
+		Text = "to hide",
+		TextColor3 = theme.SubText,
+		TextSize = 10,
+		LayoutOrder = 2,
+		Parent = hint,
+	})
+	Themed(hintLabel, "TextColor3", "SubText")
+	OnClick(hint, function() window:Toggle(false) end)
+
+	-- Content area ----------------------------------------------------------
+	local content = New("Frame", {
+		BackgroundColor3 = theme.Content,
+		Position = UDim2.new(0, 172, 0, 0),
+		Size = UDim2.new(1, -172, 1, 0),
+		BorderSizePixel = 0,
+		Parent = root,
+	})
+	Themed(content, "BackgroundColor3", "Content")
+	window._content = content
+
+	local closeHolder = New("Frame", {
+		BackgroundTransparency = 1,
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -14, 0, 14),
+		Size = UDim2.fromOffset(24, 24),
+		ZIndex = 5,
+		Parent = content,
+	})
+	local closeIcon = Icon("x", closeHolder, 15, "SubText")
+	OnClick(closeHolder, function() window:Toggle(false) end)
+	OnHover(closeHolder,
+		function() Tween(closeIcon, { GroupColor3 = T("Text") }, 0.12) end,
+		function() Tween(closeIcon, { GroupColor3 = T("SubText") }, 0.15) end)
+
+	local pageHolder = New("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.fromScale(1, 1),
+		Parent = content,
+	})
+	window._pageHolder = pageHolder
+
+	-- Notification stack ----------------------------------------------------
+	local notifHolder = New("Frame", {
+		BackgroundTransparency = 1,
+		AnchorPoint = Vector2.new(1, 1),
+		Position = UDim2.new(1, -16, 1, -16),
+		Size = UDim2.new(0, 290, 1, -32),
+		ZIndex = 20,
+		Parent = gui,
+	})
+	window._notifHolder = notifHolder
+	List(notifHolder, {
+		VerticalAlignment = Enum.VerticalAlignment.Bottom,
+		HorizontalAlignment = Enum.HorizontalAlignment.Right,
+		Padding = UDim.new(0, 8),
+	})
+
+	-- Dragging --------------------------------------------------------------
+	local dragOffset = Vector2.new(0, 0)
+	local function MousePos(input)
+		return Vector2.new(input.Position.X, input.Position.Y)
+	end
+	local function StartDrag(input)
+		local center = root.AbsolutePosition + root.AbsoluteSize / 2
+		dragOffset = MousePos(input) - center
+	end
+	local function MoveDrag(input)
+		local viewport = Camera.ViewportSize
+		local target = MousePos(input) - dragOffset
+		local half = root.AbsoluteSize / 2
+		target = Vector2.new(
+			math.clamp(target.X, half.X * 0.4, viewport.X - half.X * 0.4),
+			math.clamp(target.Y, half.Y * 0.4, viewport.Y - half.Y * 0.4))
+		Tween(root, {
+			Position = UDim2.new(0.5, target.X - viewport.X / 2, 0.5, target.Y - viewport.Y / 2),
+		}, 0.08, Enum.EasingStyle.Quad)
+	end
+	Drag(sidebar, StartDrag, MoveDrag)
+	-- Drag from the content header too (top 60px strip)
+	local dragStrip = New("Frame", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(0, 0),
+		Size = UDim2.new(1, -50, 0, 60),
+		ZIndex = 4,
+		Parent = content,
+	})
+	Drag(dragStrip, StartDrag, MoveDrag)
+
+	-- Auto scale on small screens -------------------------------------------
+	window:_updateScale()
+	Connect(Camera:GetPropertyChangedSignal("ViewportSize"), function()
+		window:_updateScale()
+	end)
+
+	-- Global toggle key -----------------------------------------------------
+	Connect(UserInputService.InputBegan, function(input, gameProcessed)
+		if gameProcessed then return end
+		if window._destroyed then return end
+		if Zephyr._listening then return end
+		if window._toggleKey and input.KeyCode == window._toggleKey then
+			window:Toggle()
+		end
+	end)
+
+	-- Open animation --------------------------------------------------------
+	Tween(root, { GroupTransparency = 0 }, 0.25)
+	Tween(window._openScale, { Scale = 1 }, 0.32, Enum.EasingStyle.Back)
+
+	-- Built-in settings tab + deferred auto-load ----------------------------
+	if opts.SettingsTab ~= false then
+		window._settingsTab = BuildSettingsTab(window)
+	end
+	task.delay(0.25, function()
+		if not window._destroyed then
+			window:LoadAutoload()
+		end
+	end)
+
+	self._lastWindow = window
+	return window
+end
+
+-- ---------------------------------------------------------------------------
+-- Public helpers
+-- ---------------------------------------------------------------------------
+
+function Zephyr:Toggle()
+	if self._lastWindow then self._lastWindow:Toggle() end
+end
+
+function Zephyr:Destroy()
+	if self._lastWindow then self._lastWindow:Destroy() end
+end
+
+Zephyr.KeyName = KeyName
+Zephyr.ColorToHex = ColorToHex
+Zephyr.HexToColor = HexToColor
+
+return Zephyr
