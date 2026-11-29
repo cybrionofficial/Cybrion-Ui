@@ -1,4 +1,4 @@
-	local Cybrion = loadstring(game:HttpGet("https://your.host/Cybrion.lua"))()
+	local Cybrion = loadstring(game:HttpGet("https://github.com/cybrionofficial/Cybrion-Ui/raw/refs/heads/main/Ui%20Library.txt"))()
 
 	local Window = Cybrion:Window({
 		Title    = "Cybrion",
