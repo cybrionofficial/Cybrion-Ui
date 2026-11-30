@@ -3,13 +3,13 @@
 > A UI library for Roblox. Windows, tabs and thirteen elements with lucide icons, eased motion and live themes.
 
 ```lua
-local Airflow = loadstring(game:HttpGet("https://raw.githubusercontent.com/PookiePepelsss/Airflow-UI/refs/heads/main/Source.luau"))()
+local Airflow = loadstring(game:HttpGet("https://raw.githubusercontent.com/cybrionofficial/Cybrion-Ui/refs/heads/main/Source.luau.txt"))()
 ```
 
 ## Quick start
 
 ```lua
-local Airflow = loadstring(game:HttpGet("https://raw.githubusercontent.com/PookiePepelsss/Airflow-UI/refs/heads/main/Source.luau"))()
+local Airflow = loadstring(game:HttpGet("https://raw.githubusercontent.com/cybrionofficial/Cybrion-Ui/refs/heads/main/Source.luau.txt"))()
 
 local Window = Airflow:CreateWindow({
     Name = "My Hub",
@@ -56,7 +56,7 @@ Window:LoadConfig()
 ```lua
 local Window = Airflow:CreateWindow({
     Name = "Airflow",
-    LoadingSubtitle = "by Pookie",
+    LoadingSubtitle = "by Cybrion",
     Icon = "wind",
     Theme = "Default",
     ToggleUIKeybind = "RightControl",
