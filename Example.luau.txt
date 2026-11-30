@@ -1,4 +1,4 @@
-local Airflow = loadstring(game:HttpGet("https://raw.githubusercontent.com/PookiePepelsss/Airflow-UI/refs/heads/main/Source.luau"))()
+local Airflow = loadstring(game:HttpGet("https://raw.githubusercontent.com/cybrionofficial/Cybrion-Ui/refs/heads/main/Source.luau.txt"))()
 
 Airflow:LoadFont({ Name = "ValleySans" }) -- downloads the font once into workspace/AirFlowFonts and uses it everywhere
 
